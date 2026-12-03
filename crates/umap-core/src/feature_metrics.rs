@@ -151,6 +151,365 @@ impl FeatureMetric<'_> {
     }
 }
 
+/// How umap-learn 0.6's Numba metric is called: with `float32` rows, the
+/// operations between row elements round to `float32`, and an integer
+/// exponent is applied by repeated squaring instead of `pow`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NumbaCall {
+    /// Both rows are `float32`.
+    pub single: bool,
+    /// The Minkowski exponent is a Python integer.
+    pub integer_exponent: bool,
+    /// The function runs inlined in umap-learn's fastmath wrapper for its
+    /// special metrics (`pairwise_special_metric`), which vectorizes the
+    /// Hellinger and Poincaré sums of `float64` rows.
+    pub wrapped: bool,
+}
+
+impl NumbaCall {
+    fn round(self, value: f64) -> f64 {
+        if self.single {
+            value as f32 as f64
+        } else {
+            value
+        }
+    }
+
+    /// `base ** exponent` for an integer exponent, by squaring in the row precision.
+    fn integer_power(self, base: f64, exponent: i64) -> f64 {
+        let mut result = 1.0;
+        let mut factor = self.round(base);
+        let mut remaining = exponent.unsigned_abs();
+        while remaining != 0 {
+            if remaining & 1 == 1 {
+                result = self.round(result * factor);
+            }
+            remaining >>= 1;
+            factor = self.round(factor * factor);
+        }
+        if exponent < 0 {
+            self.round(1.0 / result)
+        } else {
+            result
+        }
+    }
+
+    /// `value ** p` as the metric computes it for a row element.
+    fn power(self, value: f64, p: f64) -> f64 {
+        if self.integer_exponent {
+            self.integer_power(value, p as i64)
+        } else {
+            value.powf(p)
+        }
+    }
+
+    fn cos(self, value: f64) -> f64 {
+        if self.single {
+            f64::from((value as f32).cos())
+        } else {
+            value.cos()
+        }
+    }
+
+    fn exp(self, value: f64) -> f64 {
+        if self.single {
+            f64::from((value as f32).exp())
+        } else {
+            value.exp()
+        }
+    }
+
+    fn sqrt(self, value: f64) -> f64 {
+        self.round(value.sqrt())
+    }
+}
+
+impl FeatureMetric<'_> {
+    /// [`Self::distance`] with the element types and summation order of
+    /// umap-learn 0.6's Numba function for the same metric.
+    pub fn distance_numba(
+        self,
+        left: &[f64],
+        right: &[f64],
+        call: NumbaCall,
+    ) -> Result<f64, &'static str> {
+        if left.len() != right.len() || left.is_empty() {
+            return Err("distance requires equal positive feature widths");
+        }
+        self.validate(left.len())?;
+        if !left.iter().chain(right).all(|value| value.is_finite()) {
+            return Err("metric inputs must be finite");
+        }
+        let distance = self.distance_numba_unchecked(left, right, call);
+        if distance.is_nan() {
+            return Err("distance is undefined for the given features");
+        }
+        Ok(distance)
+    }
+
+    fn distance_numba_unchecked(self, left: &[f64], right: &[f64], call: NumbaCall) -> f64 {
+        // Differences of two row elements keep the row precision.
+        let difference = |i: usize| call.round(left[i] - right[i]);
+        let n = left.len();
+        match self {
+            Self::Minkowski(p) => {
+                let mut result = 0.0;
+                for i in 0..n {
+                    result += call.power(difference(i).abs(), p);
+                }
+                result.powf(1.0 / p)
+            }
+            Self::WeightedMinkowski(p, weights) => {
+                let mut result = 0.0;
+                for (i, weight) in weights.iter().enumerate().take(n) {
+                    result += weight * call.power(difference(i).abs(), p);
+                }
+                result.powf(1.0 / p)
+            }
+            Self::StandardizedEuclidean(variance) => {
+                let mut result = 0.0;
+                for (i, sigma) in variance.iter().enumerate().take(n) {
+                    result += call.integer_power(difference(i), 2) / sigma;
+                }
+                result.sqrt()
+            }
+            Self::Mahalanobis(vinv) => {
+                // The reference stores the differences in a float32 buffer.
+                let diff: Vec<f64> = (0..n).map(|i| difference(i) as f32 as f64).collect();
+                let mut result = 0.0;
+                for (i, row) in vinv.chunks_exact(n).enumerate() {
+                    let mut tmp = 0.0;
+                    for (v, d) in row.iter().zip(&diff) {
+                        tmp += v * d;
+                    }
+                    result += tmp * diff[i];
+                }
+                result.sqrt()
+            }
+            Self::Haversine => {
+                let sin_lat = (0.5 * difference(0)).sin();
+                let sin_long = (0.5 * difference(1)).sin();
+                let cosines = call.round(call.cos(left[0]) * call.cos(right[0]));
+                let result = (sin_lat * sin_lat + cosines * (sin_long * sin_long)).sqrt();
+                2.0 * result.asin()
+            }
+            Self::Poincare => {
+                // NumPy sums inside Numba run in order in the row precision.
+                let mut u_norm = 0.0;
+                let mut v_norm = 0.0;
+                let mut squared = 0.0;
+                if call.wrapped {
+                    let terms = |f: &dyn Fn(usize) -> f64| (0..n).map(f).collect::<Vec<_>>();
+                    u_norm = lane_sum(&terms(&|i| left[i] * left[i]), 4, true);
+                    v_norm = lane_sum(&terms(&|i| right[i] * right[i]), 4, true);
+                    squared = lane_sum(
+                        &terms(&|i| {
+                            let d = left[i] - right[i];
+                            d * d
+                        }),
+                        4,
+                        true,
+                    );
+                } else {
+                    for i in 0..n {
+                        u_norm = call.round(u_norm + call.round(left[i] * left[i]));
+                        v_norm = call.round(v_norm + call.round(right[i] * right[i]));
+                        let d = difference(i);
+                        squared = call.round(squared + call.round(d * d));
+                    }
+                }
+                if 1.0 - u_norm <= 0.0 || 1.0 - v_norm <= 0.0 {
+                    // Outside the ball the reference divides by zero or
+                    // takes the inverse cosine of a value below one.
+                    return f64::NAN;
+                }
+                c_acosh(1.0 + 2.0 * (squared / ((1.0 - u_norm) * (1.0 - v_norm))))
+            }
+            Self::Hellinger => numba_hellinger(left, right, call),
+            Self::SoftmaxHellinger => {
+                let p = numba_softmax(left, call);
+                let q = numba_softmax(right, call);
+                numba_hellinger(&p, &q, NumbaCall::default())
+            }
+            Self::SymmetricKl(z) => {
+                // The fastmath kernel sums the smoothed rows in AVX2 lanes,
+                // multiplies by the totals' reciprocals and fuses each term.
+                let x_scale = 1.0 / smoothed_total(left, z);
+                let y_scale = 1.0 / smoothed_total(right, z);
+                let (mut kl1, mut kl2) = (0.0_f64, 0.0_f64);
+                for i in 0..n {
+                    let p = (left[i] + z) * x_scale;
+                    let q = (right[i] + z) * y_scale;
+                    kl1 = p.mul_add((p / q).ln(), kl1);
+                    kl2 = q.mul_add((q / p).ln(), kl2);
+                }
+                (kl2 + kl1) * 0.5
+            }
+        }
+    }
+}
+
+/// `sum(values + z)` as umap-learn's fastmath symmetric KL kernel reduces it:
+/// each lane adds `z` before the element, in 16-element blocks of four 4-lane
+/// accumulators, then a 4-lane remainder seeded with the sum, then one at a time.
+fn smoothed_total(values: &[f64], z: f64) -> f64 {
+    let n = values.len();
+    let step = |sum: f64, i: usize| (sum + z) + values[i];
+    let reduce = |lanes: [f64; 4]| (lanes[0] + lanes[2]) + (lanes[1] + lanes[3]);
+    let mut i = 0;
+    let mut sum = 0.0;
+    if n >= 16 {
+        let mut blocks = [[0.0_f64; 4]; 4];
+        while i + 16 <= n {
+            for (j, block) in blocks.iter_mut().enumerate() {
+                for (lane, value) in block.iter_mut().enumerate() {
+                    *value = step(*value, i + 4 * j + lane);
+                }
+            }
+            i += 16;
+        }
+        sum = reduce(std::array::from_fn(|lane| {
+            (blocks[2][lane] + blocks[3][lane]) + (blocks[0][lane] + blocks[1][lane])
+        }));
+    }
+    if n >= 4 && n - i >= 4 {
+        let mut lanes = [sum, 0.0, 0.0, 0.0];
+        while i + 4 <= n {
+            for (lane, value) in lanes.iter_mut().enumerate() {
+                *value = step(*value, i + lane);
+            }
+            i += 4;
+        }
+        sum = reduce(lanes);
+    }
+    while i < n {
+        sum = step(sum, i);
+        i += 1;
+    }
+    sum
+}
+
+unsafe extern "C" {
+    /// The C runtime's inverse hyperbolic cosine, which Numba's `np.arccosh` calls.
+    #[link_name = "acosh"]
+    fn libm_acosh(value: f64) -> f64;
+}
+
+fn c_acosh(value: f64) -> f64 {
+    // SAFETY: `acosh` is a pure function of one double in the C runtime.
+    unsafe { libm_acosh(value) }
+}
+
+/// A sum reduced in AVX2 lanes: blocks of `accumulators` 4-lane vectors,
+/// then (when `epilogue`) one 4-lane vector seeded with the sum, then one
+/// element at a time.
+fn lane_sum(values: &[f64], accumulators: usize, epilogue: bool) -> f64 {
+    let n = values.len();
+    let block = 4 * accumulators;
+    let reduce = |lanes: [f64; 4]| (lanes[0] + lanes[2]) + (lanes[1] + lanes[3]);
+    let mut i = 0;
+    let mut sum = 0.0;
+    if n >= block {
+        let mut acc = vec![[0.0_f64; 4]; accumulators];
+        while i + block <= n {
+            for (j, vector) in acc.iter_mut().enumerate() {
+                for (lane, value) in vector.iter_mut().enumerate() {
+                    *value += values[i + 4 * j + lane];
+                }
+            }
+            i += block;
+        }
+        let combined: [f64; 4] = std::array::from_fn(|lane| match accumulators {
+            1 => acc[0][lane],
+            2 => acc[1][lane] + acc[0][lane],
+            _ => (acc[2][lane] + acc[3][lane]) + (acc[0][lane] + acc[1][lane]),
+        });
+        sum = reduce(combined);
+    }
+    if epilogue && n - i >= 4 {
+        let mut lanes = [sum, 0.0, 0.0, 0.0];
+        while i + 4 <= n {
+            for (lane, value) in lanes.iter_mut().enumerate() {
+                *value += values[i + lane];
+            }
+            i += 4;
+        }
+        sum = reduce(lanes);
+    }
+    for value in &values[i..] {
+        sum += value;
+    }
+    sum
+}
+
+fn numba_hellinger(left: &[f64], right: &[f64], call: NumbaCall) -> f64 {
+    let (mut result, mut left_total, mut right_total) = (0.0_f64, 0.0_f64, 0.0_f64);
+    if left.iter().chain(right).any(|&value| value < 0.0) {
+        return f64::NAN;
+    }
+    if call.wrapped {
+        let roots: Vec<f64> = left
+            .iter()
+            .zip(right)
+            .map(|(a, b)| (a * b).sqrt())
+            .collect();
+        let profile = crate::cpu_profile::cpu_profile();
+        if matches!(
+            profile,
+            crate::cpu_profile::CpuProfile::Generic | crate::cpu_profile::CpuProfile::AvxNoFma
+        ) {
+            // Baseline x86-64 and AVX without FMA sum in 2-lane pairs (blocks of four).
+            let narrow =
+                |values: &[f64]| crate::cpu_profile::narrow_f64_sum(values.len(), |i| values[i]);
+            result = narrow(&roots);
+            left_total = narrow(left);
+            right_total = narrow(right);
+        } else {
+            result = lane_sum(&roots, 2, false);
+            left_total = lane_sum(left, 2, false);
+            right_total = lane_sum(right, 2, false);
+        }
+    } else {
+        for (&a, &b) in left.iter().zip(right) {
+            result += call.sqrt(call.round(a * b));
+            left_total += a;
+            right_total += b;
+        }
+    }
+    if left_total == 0.0 && right_total == 0.0 {
+        0.0
+    } else if left_total == 0.0 || right_total == 0.0 {
+        1.0
+    } else {
+        let denominator = (left_total * right_total).sqrt();
+        if result > denominator {
+            0.0
+        } else {
+            (1.0 - result / denominator).sqrt()
+        }
+    }
+}
+
+fn numba_softmax(values: &[f64], call: NumbaCall) -> Vec<f64> {
+    let maximum = values[1..]
+        .iter()
+        .fold(values[0], |m, &v| if v > m { v } else { m });
+    let mut out: Vec<f64> = values
+        .iter()
+        .map(|&v| call.exp(call.round(v - maximum)))
+        .collect();
+    let total: f64 = out.iter().fold(0.0, |sum, &v| sum + v);
+    if total == 0.0 {
+        out.fill(1.0 / values.len() as f64);
+    } else {
+        let inverse = 1.0 / total;
+        for value in &mut out {
+            *value *= inverse;
+        }
+    }
+    out
+}
+
 fn hellinger(left: impl Iterator<Item = f64>, right: impl Iterator<Item = f64>) -> f64 {
     let (mut left_total, mut right_total, mut overlap) = (0.0, 0.0, 0.0);
     for (a, b) in left.zip(right) {
@@ -206,6 +565,7 @@ pub fn rank_feature_rows(
 ) -> Result<RankedFeatureRows, &'static str> {
     rank_feature_rows_with_tie_ranking(
         metric,
+        NumbaCall::default(),
         training,
         queries,
         width,
@@ -219,8 +579,10 @@ pub fn rank_feature_rows(
 ///
 /// The callback receives distances in training-column order and returns the closest
 /// k columns in the desired order. Training ranks retain deterministic index ordering.
+#[allow(clippy::too_many_arguments)]
 pub fn rank_feature_rows_with_tie_ranking(
     metric: FeatureMetric<'_>,
+    call: NumbaCall,
     training: &[f64],
     queries: Option<&[f64]>,
     width: usize,
@@ -267,7 +629,7 @@ pub fn rank_feature_rows_with_tie_ranking(
             if training_rows && index == row {
                 continue;
             }
-            let distance = metric.distance_unchecked(query, other);
+            let distance = metric.distance_numba_unchecked(query, other, call);
             if distance.is_nan() {
                 return Err("distance is undefined for the given features");
             }

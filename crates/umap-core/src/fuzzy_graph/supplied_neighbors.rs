@@ -117,6 +117,30 @@ pub fn fit_supplied_neighbors_graph(
     )
 }
 
+/// [`fit_supplied_neighbors_graph`] for the ranks of an approximate neighbor
+/// search. Those can hold small negative distances: the reference's cosine
+/// search reports `1 - 2^(-log2(dot))` with a dot product rounded above one
+/// between duplicate rows, and fits the graph from them unchanged.
+pub fn fit_searched_neighbors_graph(
+    indices: &[i32],
+    distances: &[f32],
+    n_rows: usize,
+    width: usize,
+    k: usize,
+    options: GraphOptions,
+    disconnection_distance: f32,
+) -> Result<CsrGraph, SuppliedNeighborsGraphError> {
+    fit_ranked_neighbors_graph(
+        indices,
+        distances,
+        (n_rows, width),
+        k,
+        options,
+        disconnection_distance,
+        true,
+    )
+}
+
 /// Fit a fuzzy graph from ranked sparse precomputed distances.
 ///
 /// As with supplied neighbors, rank zero is skipped during scale estimation.

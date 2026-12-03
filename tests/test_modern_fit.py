@@ -79,3 +79,16 @@ def test_modern_fit_matches_public_wheel_with_integer_seed():
     result = model.fit_transform(data)
     assert_bits(result, case["embedding_bits"])
     assert model.transform(data.copy()) is result
+
+
+@pytest.mark.parametrize("init", ["spectral", "random", "recursive"])
+def test_modern_fit_accepts_the_approximate_search_graph(init):
+    # From 4,096 rows the Euclidean graph comes from the approximate search,
+    # which hands over its CSR components as bytes.
+    data = np.random.default_rng(0).standard_normal((4096, 8)).astype(np.float32)
+    model = UMAP(compatibility_layout=False, init=init, n_epochs=2, random_state=42, n_jobs=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        embedding = model.fit_transform(data)
+    assert embedding.shape == (4096, 2)
+    assert np.isfinite(embedding).all()

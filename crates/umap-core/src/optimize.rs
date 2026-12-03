@@ -10,9 +10,9 @@ use std::fmt;
 use crate::densmap::DensityOptimizer;
 use crate::fuzzy_graph::CsrGraph;
 use crate::layout::{
-    DistanceReduction, LayoutError, attractive_update_with_distance,
-    negative_example_update_with_distance, negative_update_fixed_tail, validate_csr_inputs,
-    validate_repulsion_strength,
+    DistanceReduction, LayoutError, attractive_update_rows_dispatch, fma_kernels_available,
+    negative_example_update_with_distance, negative_update_fixed_tail_dispatch,
+    validate_csr_inputs, validate_repulsion_strength,
 };
 use crate::sampling::{EdgeSamplingCursor, SamplingError, seeded_train_positive_interval};
 
@@ -256,6 +256,8 @@ pub(crate) fn optimize_csr_with_density(
         OptimizeMode::Injected => DistanceReduction::Sequential,
         OptimizeMode::SeededCompatibility => DistanceReduction::SeededCompatibility,
     };
+    // Detected once per run; the kernels are bit-identical either way.
+    let fma = fma_kernels_available();
     // Initial coordinates were validated above and ordinary updates check
     // their output. Density updates can deliberately write NaNs.
     let validated_compatibility =
@@ -320,7 +322,10 @@ pub(crate) fn optimize_csr_with_density(
                     && !packed_layout
                         .is_some_and(|layout| layout.attract(embedding, row, index, alpha))
                 {
-                    attractive_update_with_distance(
+                    // The parameters were validated before the loop, and alpha
+                    // stays finite and non-negative as it decays.
+                    attractive_update_rows_dispatch(
+                        fma,
                         embedding,
                         n_components,
                         row,
@@ -374,6 +379,7 @@ pub(crate) fn optimize_csr_with_density(
                         alpha,
                         distance_reduction,
                         validated_compatibility,
+                        fma,
                     )?;
                 }
             }
@@ -394,6 +400,7 @@ pub(crate) fn optimize_csr_with_density(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn negative_update_rows(
     embedding: &mut [f32],
     n_components: usize,
@@ -405,6 +412,7 @@ fn negative_update_rows(
     learning_rate: f64,
     distance_reduction: DistanceReduction,
     validated_compatibility: bool,
+    fma: bool,
 ) -> Result<(), LayoutError> {
     let source_start = source * n_components;
     let vertex_start = vertex * n_components;
@@ -420,7 +428,15 @@ fn negative_update_rows(
         (current, other)
     };
     if validated_compatibility {
-        return negative_update_fixed_tail(current, other, a, b, repulsion_strength, learning_rate);
+        return negative_update_fixed_tail_dispatch(
+            fma,
+            current,
+            other,
+            a,
+            b,
+            repulsion_strength,
+            learning_rate,
+        );
     }
     negative_example_update_with_distance(
         current,

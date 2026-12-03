@@ -1,5 +1,7 @@
 """Named distances used by the public graph helpers."""
 
+import numbers
+
 import numpy as np
 from scipy import stats
 
@@ -105,6 +107,18 @@ def _magnitude(x, y, name):
 
 
 def euclidean(x, y):
+    x, y = np.asarray(x), np.asarray(y)
+    if (
+        x.ndim == 1 and y.ndim == 1 and x.size == y.size
+        and np.result_type(x.dtype, y.dtype) == np.float64
+        and not (x.dtype.kind in "iub" and y.dtype.kind in "iub")
+    ):
+        # umap-learn's Numba kernel fuses each square into the running sum:
+        # in vector lanes when both rows are contiguous, else one at a time.
+        contiguous = x.flags.c_contiguous and y.flags.c_contiguous
+        return _native._reference_euclidean(
+            x.astype(np.float64, copy=False).tolist(), y.astype(np.float64, copy=False).tolist(), contiguous,
+        )
     return _magnitude(x, y, "euclidean")
 
 
@@ -260,10 +274,21 @@ def _metric_parameters(name, width, kwargs):
     return parameter, values
 
 
-def _configured_distance(x, y, name, kwargs):
+def _numba_call(name, kwargs, *rows):
+    """How umap-learn's Numba function sees the rows and the Minkowski exponent."""
+    single = all(np.asarray(row).dtype == np.float32 for row in rows)
+    exponent = kwargs.get("p", 2) if name in ("minkowski", "weighted_minkowski") else None
+    integer_exponent = isinstance(exponent, (numbers.Integral, np.integer))
+    return single, integer_exponent
+
+
+def _configured_distance(x, y, name, kwargs, *, wrapped=False):
+    single, integer_exponent = _numba_call(name, kwargs, x, y)
     x, y = _feature_pair(x, y)
     parameter, values = _metric_parameters(name, len(x), kwargs)
-    return _native._feature_metric_distance(name, parameter, values, x.tolist(), y.tolist())
+    return _native._feature_metric_distance(
+        name, parameter, values, x.tolist(), y.tolist(), single, integer_exponent, wrapped,
+    )
 
 
 def minkowski(x, y, p=2):

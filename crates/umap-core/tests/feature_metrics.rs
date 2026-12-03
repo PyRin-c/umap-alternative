@@ -1,6 +1,6 @@
 use umap_core::approximate_neighbors::DenseApproximateIndex;
 use umap_core::feature_metrics::{
-    FeatureMetric, rank_feature_rows, rank_feature_rows_with_tie_ranking,
+    FeatureMetric, NumbaCall, rank_feature_rows, rank_feature_rows_with_tie_ranking,
 };
 use umap_core::neighbors::DistanceMetric;
 
@@ -72,6 +72,7 @@ fn configured_query_accepts_only_valid_tie_permutations() {
     let query = [1.0];
     let ranked = rank_feature_rows_with_tie_ranking(
         metric,
+        NumbaCall::default(),
         &training,
         Some(&query),
         1,
@@ -88,6 +89,7 @@ fn configured_query_accepts_only_valid_tie_permutations() {
     assert_eq!(ranked.distances, [1.0, 1.0]);
     let duplicate = rank_feature_rows_with_tie_ranking(
         metric,
+        NumbaCall::default(),
         &training,
         Some(&query),
         1,

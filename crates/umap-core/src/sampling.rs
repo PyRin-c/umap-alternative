@@ -281,6 +281,21 @@ impl EdgeSamplingCursor {
     /// advanced in one checked multiplication/addition so an overflowing or
     /// non-progressing update cannot leave an infinite/invalid backlog.
     pub fn take_negative_samples(&mut self, epoch: f64) -> Result<usize, SamplingError> {
+        self.take_negative_samples_rounding(epoch, false)
+    }
+
+    /// [`Self::take_negative_samples`], advancing the due time with one fused
+    /// multiply-add as umap-learn 0.6's modern layout kernels do (they are
+    /// compiled with floating-point contraction), when the CPU profile fuses.
+    pub fn take_negative_samples_fused(&mut self, epoch: f64) -> Result<usize, SamplingError> {
+        self.take_negative_samples_rounding(epoch, crate::cpu_profile::cpu_profile().fused())
+    }
+
+    fn take_negative_samples_rounding(
+        &mut self,
+        epoch: f64,
+        fused: bool,
+    ) -> Result<usize, SamplingError> {
         validate_epoch(epoch)?;
         if epoch < self.next_negative {
             return Ok(0);
@@ -301,7 +316,11 @@ impl EdgeSamplingCursor {
         }
 
         let advance = self.negative_interval * count_as_f64;
-        let next_negative = self.next_negative + advance;
+        let next_negative = if fused {
+            count_as_f64.mul_add(self.negative_interval, self.next_negative)
+        } else {
+            self.next_negative + advance
+        };
         if !advance.is_finite() || !next_negative.is_finite() || next_negative <= self.next_negative
         {
             return Err(SamplingError::NegativeScheduleOverflow {

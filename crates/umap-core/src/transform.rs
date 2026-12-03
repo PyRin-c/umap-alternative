@@ -597,6 +597,20 @@ pub fn initialize_transform_embedding(
     initialize_transform_embedding_impl(graph, fitted_embedding, n_components, false, false)
 }
 
+/// Initialize held-out coordinates as the embedding transform does, summing
+/// repeated edges first (umap-learn converts the graph to CSR).
+///
+/// # Errors
+///
+/// Returns an error for an invalid embedding shape or malformed COO entries.
+pub fn initialize_summed_transform_embedding(
+    graph: &CooGraph,
+    fitted_embedding: &[f32],
+    n_components: usize,
+) -> Result<Vec<f32>, TransformInitializationError> {
+    initialize_transform_embedding_impl(graph, fitted_embedding, n_components, true, false)
+}
+
 fn initialize_transform_embedding_impl(
     graph: &CooGraph,
     fitted_embedding: &[f32],

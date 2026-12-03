@@ -1,3 +1,5 @@
+mod rinnd_backend;
+
 use pyo3::exceptions::{
     PyIndexError, PyNotImplementedError, PyRuntimeWarning, PyValueError, PyZeroDivisionError,
 };
@@ -6,7 +8,10 @@ use pyo3::types::PyBytes;
 use pyo3::wrap_pyfunction;
 
 use umap_core::aligned::{AlignedLayoutConfig, optimize_aligned_layout};
-use umap_core::approximate_neighbors::{DenseApproximateIndex, use_approximate_search};
+use umap_core::approximate_neighbors::{
+    DebugHeapStage, DenseApproximateIndex, PynndMetric, SparseApproximateIndex, SparseMetric,
+    debug_forest_leaves, debug_nn_descent_stages, use_approximate_search,
+};
 use umap_core::density::{
     DensityError, OriginalRadiusInput, embedding_radius_log_inputs_euclidean,
     original_radius_log_inputs,
@@ -17,13 +22,13 @@ use umap_core::embedding::{
     DenseEmbedding, DenseEmbeddingConfig, DenseEmbeddingInit, EmbeddingLayoutConfig,
     fit_dense_embedding_seeded_with_graph_options, fit_graph_embedding_with_rng,
 };
-use umap_core::feature_metrics::{FeatureMetric, rank_feature_rows_with_tie_ranking};
+use umap_core::feature_metrics::{FeatureMetric, NumbaCall, rank_feature_rows_with_tie_ranking};
 use umap_core::fit::{
     DenseContinuousTarget, apply_categorical_target, apply_continuous_target,
     fit_dense_categorical_graph_with_diagnostics, fit_dense_continuous_graph,
     fit_dense_graph_with_cutoff, fit_dense_graph_with_options, fit_precomputed_graph_with_cutoff,
-    fit_precomputed_graph_with_options, fit_sparse_precomputed_ranked_graph,
-    fit_supplied_neighbors_graph,
+    fit_precomputed_graph_with_options, fit_searched_neighbors_graph,
+    fit_sparse_precomputed_ranked_graph, fit_supplied_neighbors_graph,
 };
 use umap_core::fuzzy_graph::{
     CsrGraph, FuzzySetOperation, GraphOptions, KnnDistances, MembershipOperation, MembershipRows,
@@ -48,7 +53,9 @@ use umap_core::packed::{
 };
 use umap_core::parametric::prepare_parametric_edges;
 use umap_core::rng::{Mt19937, recursive_part_labels};
-use umap_core::row_distances::{MetricRow, row_distance};
+use umap_core::row_distances::{
+    MetricRow, reference_euclidean_f64, reference_euclidean_f64_strided, row_distance,
+};
 use umap_core::sampling::{ModernSampledLayout, ModernSamplingConfig};
 use umap_core::sparse::{
     CsrFeatures, SparseTieDistances, fit_sparse_euclidean_graph_with_cutoff,
@@ -58,10 +65,10 @@ use umap_core::sparse::{
 use umap_core::transform::{
     CooGraph, DenseEmbeddingTransformConfig, DenseEmbeddingTransformError,
     NeighborhoodInitializationError, TransformInitializationError, initialize_csr_transform,
-    initialize_ranked_transform, transform_dense_embedding_with_options,
-    transform_dense_graph_with_cutoff, transform_dense_graph_with_tie_ranking,
-    transform_embedding_from_graph, transform_embedding_from_partial_graph,
-    transform_ranked_neighbors_graph,
+    initialize_ranked_transform, initialize_summed_transform_embedding,
+    transform_dense_embedding_with_options, transform_dense_graph_with_cutoff,
+    transform_dense_graph_with_tie_ranking, transform_embedding_from_graph,
+    transform_embedding_from_partial_graph, transform_ranked_neighbors_graph,
 };
 use umap_core::update::{
     DenseUpdateConfig, DenseUpdateError, fit_dense_update_graph, update_dense_embedding,
@@ -84,6 +91,8 @@ type MembershipBuffers = (Vec<usize>, Vec<usize>, Vec<f64>);
 type NeighborMembershipComponents = (Vec<i32>, Vec<i32>, Vec<f32>, Option<Vec<f32>>);
 type RowGroups = (Vec<usize>, Vec<usize>, Vec<usize>);
 type CooComponents = ((usize, usize), Vec<usize>, Vec<usize>, Vec<f32>);
+/// A prepared search graph's links per row and row positions (diagnostics).
+type SearchGraphComponents = (Vec<Vec<usize>>, Option<Vec<usize>>);
 type EmbeddingComponents = (CsrComponents, (usize, usize), Vec<f32>);
 type RngState = (Vec<u32>, usize);
 type GaussianRngState = (Vec<u32>, usize, Option<f64>);
@@ -606,6 +615,20 @@ fn metric_row_words<T, const N: usize>(
     Ok(words.iter().copied().map(decode).collect())
 }
 
+fn sparse_index_words(values: &[u8]) -> PyResult<Vec<usize>> {
+    let (words, trailing) = values.as_chunks::<8>();
+    if !trailing.is_empty() {
+        return Err(PyValueError::new_err("invalid CSR index byte width"));
+    }
+    words
+        .iter()
+        .map(|&word| {
+            usize::try_from(i64::from_ne_bytes(word))
+                .map_err(|_| PyValueError::new_err("CSR indices and offsets must fit usize"))
+        })
+        .collect()
+}
+
 fn encode_words<'py, T: Copy, const N: usize>(
     py: Python<'py>,
     values: &[T],
@@ -643,6 +666,23 @@ fn with_metric_row(
         )?)),
         _ => Err(PyValueError::new_err("unsupported metric row dtype")),
     }
+}
+
+/// Euclidean distance with umap-learn's Numba summation order for `f64` rows:
+/// vectorized when both rows are contiguous, otherwise fused element by element.
+#[pyfunction]
+#[pyo3(signature = (x, y, contiguous=true))]
+fn _reference_euclidean(x: Vec<f64>, y: Vec<f64>, contiguous: bool) -> PyResult<f64> {
+    if x.len() != y.len() {
+        return Err(PyValueError::new_err(
+            "distance vectors must have the same length",
+        ));
+    }
+    Ok(if contiguous {
+        reference_euclidean_f64(&x, &y)
+    } else {
+        reference_euclidean_f64_strided(&x, &y)
+    })
 }
 
 #[pyfunction]
@@ -690,6 +730,10 @@ fn parse_feature_metric<'a>(
 }
 
 #[pyfunction]
+#[pyo3(signature = (
+    name, parameter, values, x, y, single=false, integer_exponent=false, wrapped=false
+))]
+#[allow(clippy::too_many_arguments)]
 fn _feature_metric_distance(
     py: Python<'_>,
     name: &str,
@@ -697,14 +741,25 @@ fn _feature_metric_distance(
     values: Vec<f64>,
     x: Vec<f64>,
     y: Vec<f64>,
+    single: bool,
+    integer_exponent: bool,
+    wrapped: bool,
 ) -> PyResult<f64> {
     let metric = parse_feature_metric(name, parameter, &values)?;
-    py.detach(|| metric.distance(&x, &y))
+    let call = NumbaCall {
+        single,
+        integer_exponent,
+        wrapped,
+    };
+    py.detach(|| metric.distance_numba(&x, &y, call))
         .map_err(PyValueError::new_err)
 }
 
 #[pyfunction]
-#[pyo3(signature = (name, parameter, values, training, queries, width, k, cutoff, rank_ties=None))]
+#[pyo3(signature = (
+    name, parameter, values, training, queries, width, k, cutoff, rank_ties=None,
+    single=false, integer_exponent=false
+))]
 #[allow(clippy::too_many_arguments)]
 fn _rank_configured_features(
     py: Python<'_>,
@@ -717,8 +772,15 @@ fn _rank_configured_features(
     k: usize,
     cutoff: f64,
     rank_ties: Option<Py<PyAny>>,
+    single: bool,
+    integer_exponent: bool,
 ) -> PyResult<(Vec<i32>, Vec<f32>, usize)> {
     let metric = parse_feature_metric(name, parameter, &values)?;
+    let call = NumbaCall {
+        single,
+        integer_exponent,
+        wrapped: false,
+    };
     let training = training.as_bytes();
     let queries = queries.map(|rows| rows.as_bytes());
     let ranked = py.detach(|| {
@@ -734,6 +796,7 @@ fn _rank_configured_features(
         });
         let ranked = rank_feature_rows_with_tie_ranking(
             metric,
+            call,
             &training,
             queries.as_deref(),
             width,
@@ -763,7 +826,11 @@ fn _uses_approximate_search(n_rows: usize, force: bool) -> bool {
 #[pymethods]
 impl NativeApproximateIndex {
     #[new]
-    #[pyo3(signature = (training, shape, k, metric, seed, *, rng_state=None))]
+    #[pyo3(signature = (
+        training, shape, k, metric, seed, *, rng_state=None, modern=false, n_threads=1,
+        pynndescent=false, minkowski_p=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         training: &Bound<'_, PyBytes>,
@@ -772,7 +839,35 @@ impl NativeApproximateIndex {
         metric: &str,
         seed: u32,
         rng_state: Option<RngState>,
+        modern: bool,
+        n_threads: usize,
+        pynndescent: bool,
+        minkowski_p: Option<(f64, bool)>,
     ) -> PyResult<Self> {
+        if pynndescent {
+            // PyNNDescent's generic-path metrics, seeded from the caller's RNG.
+            let generic = PynndMetric::parse(metric, minkowski_p)
+                .ok_or_else(|| PyValueError::new_err(format!("unsupported metric {metric:?}")))?;
+            let (words, cursor) = rng_state.ok_or_else(|| {
+                PyValueError::new_err("a PyNNDescent metric requires the caller's RNG")
+            })?;
+            let data = training.as_bytes();
+            return py.detach(|| {
+                let data = metric_row_words(data, f32::from_ne_bytes)?;
+                let mut rng = Mt19937::from_state(&words, cursor)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?;
+                let index = DenseApproximateIndex::build_pynndescent(
+                    &data, shape.0, shape.1, k, generic, &mut rng, modern, n_threads,
+                )
+                .map_err(|error| PyValueError::new_err(error.to_string()))?
+                .into_owned();
+                let (words, cursor) = rng.state();
+                Ok(Self {
+                    index,
+                    rng_after: Some((words.to_vec(), cursor)),
+                })
+            });
+        }
         let metric = parse_metric(metric)?;
         let data = training.as_bytes();
         py.detach(|| {
@@ -780,8 +875,8 @@ impl NativeApproximateIndex {
             let (index, rng_after) = if let Some((words, cursor)) = rng_state {
                 let mut rng = Mt19937::from_state(&words, cursor)
                     .map_err(|error| PyValueError::new_err(error.to_string()))?;
-                let index = DenseApproximateIndex::build_with_rng(
-                    &data, shape.0, shape.1, k, metric, &mut rng,
+                let index = DenseApproximateIndex::build_with_rng_for_threads(
+                    &data, shape.0, shape.1, k, metric, &mut rng, modern, n_threads,
                 );
                 let (words, cursor) = rng.state();
                 (index, Some((words.to_vec(), cursor)))
@@ -802,6 +897,13 @@ impl NativeApproximateIndex {
         self.rng_after.clone()
     }
 
+    /// Diagnostics: the prepared search graph's links and row positions.
+    fn _debug_search_graph(&self) -> Option<SearchGraphComponents> {
+        self.index
+            .debug_search_graph()
+            .map(|(edges, positions)| (edges.to_vec(), positions.map(<[usize]>::to_vec)))
+    }
+
     fn training_ranks(&self) -> (Vec<i32>, Vec<f32>) {
         let ranks = self.index.training_ranks();
         (ranks.indices.clone(), ranks.distances.clone())
@@ -817,7 +919,7 @@ impl NativeApproximateIndex {
         let ranks = self.index.training_ranks();
         let graph = py
             .detach(|| {
-                fit_supplied_neighbors_graph(
+                fit_searched_neighbors_graph(
                     &ranks.indices,
                     &ranks.distances,
                     ranks.indices.len() / ranks.width,
@@ -1535,9 +1637,276 @@ fn _recursive_part_labels(
     recursive_part_labels(seed, &rows, n_parts)
 }
 
+/// Coarse-level label propagation with the share rule, then outlier labels.
+/// umap-learn 0.6's sparse PyNNDescent index over canonical CSR rows, built
+/// from the caller's RNG state.
+#[pyclass(module = "umap_alternative._native")]
+struct NativeSparseApproximateIndex {
+    index: SparseApproximateIndex,
+    rng_after: RngState,
+}
+
+#[pymethods]
+impl NativeSparseApproximateIndex {
+    #[new]
+    #[pyo3(signature = (indptr, indices, data, n_features, k, metric, rng_state, *, modern, n_threads))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        py: Python<'_>,
+        indptr: &Bound<'_, PyBytes>,
+        indices: &Bound<'_, PyBytes>,
+        data: &Bound<'_, PyBytes>,
+        n_features: usize,
+        k: usize,
+        metric: &str,
+        rng_state: RngState,
+        modern: bool,
+        n_threads: usize,
+    ) -> PyResult<Self> {
+        let metric = SparseMetric::parse(metric, n_features).ok_or_else(|| {
+            PyValueError::new_err(format!("unsupported sparse metric {metric:?}"))
+        })?;
+        let (words, cursor) = rng_state;
+        let (indptr, indices, data) = (indptr.as_bytes(), indices.as_bytes(), data.as_bytes());
+        py.detach(|| {
+            let mut rng = Mt19937::from_state(&words, cursor)
+                .map_err(|error| PyValueError::new_err(error.to_string()))?;
+            let index = SparseApproximateIndex::build(
+                sparse_index_words(indptr)?,
+                sparse_index_words(indices)?,
+                metric_row_words(data, f32::from_ne_bytes)?,
+                n_features,
+                k,
+                metric,
+                &mut rng,
+                modern,
+                n_threads,
+            )
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+            let (words, cursor) = rng.state();
+            Ok(Self {
+                index,
+                rng_after: (words.to_vec(), cursor),
+            })
+        })
+    }
+
+    fn rng_after(&self) -> RngState {
+        self.rng_after.clone()
+    }
+
+    fn training_ranks(&self) -> (Vec<i32>, Vec<f32>) {
+        let ranks = self.index.training_ranks();
+        (ranks.indices.clone(), ranks.distances.clone())
+    }
+
+    #[pyo3(signature = (graph_options=None))]
+    fn training_graph(
+        &self,
+        py: Python<'_>,
+        graph_options: Option<(f64, f64)>,
+    ) -> PyResult<CsrComponents> {
+        let options = parse_graph_options(graph_options)?.unwrap_or_default();
+        let ranks = self.index.training_ranks();
+        let graph = py
+            .detach(|| {
+                fit_searched_neighbors_graph(
+                    &ranks.indices,
+                    &ranks.distances,
+                    ranks.indices.len() / ranks.width,
+                    ranks.width,
+                    ranks.width,
+                    options,
+                    f32::INFINITY,
+                )
+            })
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok((
+            (graph.n_rows, graph.n_cols),
+            graph.indptr,
+            graph.indices,
+            graph.data,
+        ))
+    }
+
+    fn query(
+        &self,
+        py: Python<'_>,
+        indptr: &Bound<'_, PyBytes>,
+        indices: &Bound<'_, PyBytes>,
+        data: &Bound<'_, PyBytes>,
+        k: usize,
+    ) -> PyResult<(Vec<i32>, Vec<f32>)> {
+        let (indptr, indices, data) = (indptr.as_bytes(), indices.as_bytes(), data.as_bytes());
+        py.detach(|| {
+            let ranks = self
+                .index
+                .query(
+                    &sparse_index_words(indptr)?,
+                    &sparse_index_words(indices)?,
+                    &metric_row_words(data, f32::from_ne_bytes)?,
+                    k,
+                )
+                .map_err(|error| PyValueError::new_err(error.to_string()))?;
+            Ok((ranks.indices, ranks.distances))
+        })
+    }
+}
+
+/// The instruction-set profile umap-learn's Numba kernels are compiled for
+/// (`NUMBA_CPU_NAME` or the host) and whether parity is verified for it.
+#[pyfunction]
+fn _cpu_profile() -> (&'static str, bool) {
+    use umap_core::cpu_profile::{CpuProfile, cpu_profile, estimated_vector_sqrt};
+    let profile = cpu_profile();
+    let name = match (profile, estimated_vector_sqrt()) {
+        // Haswell and Broadwell tunings estimate vectorized square roots.
+        (CpuProfile::Avx2Fma, true) => "x86-64 AVX2+FMA (Haswell or Broadwell tuning)",
+        _ => profile.name(),
+    };
+    (name, profile.verified())
+}
+
+/// Label the rows left unlabeled by label propagation as umap-learn 0.6's
+/// `label_outliers` does: the first labeled vertex a last-in, first-out
+/// search reaches, else a label drawn from `seed` offset by the row.
+#[pyfunction]
+fn _label_outliers(
+    indptr: Vec<usize>,
+    indices: Vec<usize>,
+    mut labels: Vec<i64>,
+    seed: [i64; 3],
+) -> PyResult<Vec<i64>> {
+    if indptr.len() != labels.len() + 1
+        || indptr.last().copied() != Some(indices.len())
+        || indices.iter().any(|&index| index >= labels.len())
+    {
+        return Err(PyValueError::new_err("invalid CSR graph"));
+    }
+    umap_core::recursive_labels::label_outliers(&indptr, &indices, &mut labels, seed);
+    Ok(labels)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn _share_label_propagation(
+    py: Python<'_>,
+    indptr: Vec<usize>,
+    indices: Vec<usize>,
+    weights: Vec<f32>,
+    labels: Vec<i64>,
+    share: f64,
+    max_sweeps: usize,
+    seed: [i64; 3],
+) -> PyResult<Vec<i64>> {
+    let n_rows = labels.len();
+    if indptr.len() != n_rows + 1
+        || indptr.last() != Some(&indices.len())
+        || weights.len() != indices.len()
+        || indptr.windows(2).any(|span| span[0] > span[1])
+        || indices.iter().any(|&index| index >= n_rows)
+    {
+        return Err(PyValueError::new_err(
+            "invalid CSR graph for label propagation",
+        ));
+    }
+    let mut labels = labels;
+    py.detach(|| {
+        umap_core::recursive_labels::share_label_propagation(
+            &indptr,
+            &indices,
+            &weights,
+            &mut labels,
+            share,
+            max_sweeps,
+            seed,
+        )
+    });
+    Ok(labels)
+}
+
 #[pyfunction]
 fn _recursive_hub_order(degrees: Vec<f32>) -> Vec<usize> {
     recursive_hub_order(&degrees)
+}
+
+/// Debug: the positive and negative samples of one modern epoch whose head
+/// is in `heads`, dispatched by the native (unprojected) sampler.
+#[pyfunction]
+#[pyo3(signature = (
+    components, coordinates, rng_state, *, optimizer, n_components, n_epochs, a, b,
+    learning_rate, repulsion_strength, negative_sample_rate, exclude_graph_neighbors,
+    refinement_schedule, epoch, heads
+))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn _debug_modern_samples(
+    components: CsrComponents,
+    coordinates: Vec<f32>,
+    rng_state: GaussianRngState,
+    optimizer: &str,
+    n_components: usize,
+    n_epochs: usize,
+    a: f64,
+    b: f64,
+    learning_rate: f64,
+    repulsion_strength: f64,
+    negative_sample_rate: f64,
+    exclude_graph_neighbors: bool,
+    refinement_schedule: bool,
+    epoch: usize,
+    heads: Vec<usize>,
+) -> PyResult<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
+    let ((n_rows, n_cols), indptr, indices, data) = components;
+    let graph = CsrGraph {
+        n_rows,
+        n_cols,
+        indptr,
+        indices,
+        data,
+    };
+    let optimizer = match optimizer {
+        "adam" => ModernOptimizer::Adam,
+        _ => ModernOptimizer::Momentum,
+    };
+    let config = ModernLayoutConfig {
+        optimizer,
+        n_components,
+        n_epochs,
+        learning_rate,
+        a,
+        b,
+        repulsion_strength,
+    };
+    let sampling = ModernSamplingConfig {
+        negative_sample_rate,
+        exclude_graph_neighbors,
+        negative_selection_range: n_rows,
+    };
+    let (words, cursor, mut gaussian) = rng_state;
+    let mut rng = Mt19937::from_state(&words, cursor)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let mut sampled = ModernSampledLayout::new(&graph, coordinates, config, sampling, &mut rng)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    if refinement_schedule {
+        sampled = sampled.with_refinement_schedule();
+    }
+    let keep: std::collections::HashSet<usize> = heads.into_iter().collect();
+    for current in 0..=epoch {
+        let result = sampled
+            .step(&mut rng, &mut gaussian)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        if current == epoch {
+            let filter = |pairs: &[(usize, usize)]| {
+                pairs
+                    .iter()
+                    .copied()
+                    .filter(|(head, _)| keep.contains(head))
+                    .collect::<Vec<_>>()
+            };
+            return Ok((filter(result.positive), filter(result.negative)));
+        }
+    }
+    Ok((Vec::new(), Vec::new()))
 }
 
 /// Apply modern epochs to already initialized coordinates.
@@ -1545,7 +1914,7 @@ fn _recursive_hub_order(degrees: Vec<f32>) -> Vec<usize> {
 #[pyo3(signature = (
     components, coordinates, rng_state, *, optimizer, n_components, n_epochs, a, b,
     learning_rate, repulsion_strength, negative_sample_rate, exclude_graph_neighbors,
-    checkpoint_epochs=None, project=None, refinement_schedule=false, coarse=false
+    checkpoint_epochs=None, project=None, refinement_schedule=false, coarse=false, window=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn _fit_modern_layout(
@@ -1566,6 +1935,7 @@ fn _fit_modern_layout(
     project: Option<Py<PyAny>>,
     refinement_schedule: bool,
     coarse: bool,
+    window: Option<usize>,
 ) -> PyResult<ModernEmbeddingComponents> {
     let ((n_rows, n_cols), indptr, indices, data) = components;
     let graph = CsrGraph {
@@ -1600,6 +1970,11 @@ fn _fit_modern_layout(
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
 
     let use_projection = project.is_some();
+    if window.is_some() && !use_projection {
+        return Err(PyValueError::new_err(
+            "a negative window requires a supplied projector",
+        ));
+    }
     if coarse && !use_projection {
         return Err(PyValueError::new_err(
             "coarse layout requires a supplied candidate order",
@@ -1624,11 +1999,22 @@ fn _fit_modern_layout(
     } else {
         Vec::new()
     };
+    // With a window, the projector returns the candidate order, the visiting
+    // order and the repulsive scale. It is called once before the first epoch.
+    let mut vertex_order: Vec<usize> = Vec::new();
+    let mut negative_scale = 1.0;
+    if let (Some(project), Some(_)) = (&project, window) {
+        (order, vertex_order, negative_scale) = project
+            .call1(py, (-1_i64, sampled.coordinates().to_vec()))?
+            .extract(py)?;
+    }
     let mut history = Vec::new();
     let mut checkpoints = checkpoint_epochs.into_iter().flatten().peekable();
     for epoch in 0..n_epochs {
         py.detach(|| {
-            if use_projection {
+            if let Some(range) = window {
+                sampled.step_with_candidate_window(&order, &vertex_order, range, negative_scale)
+            } else if use_projection {
                 sampled.step_with_candidate_order(&order)
             } else {
                 sampled.step(&mut rng, &mut gaussian)
@@ -1640,9 +2026,12 @@ fn _fit_modern_layout(
             history.push(sampled.coordinates().to_vec());
         }
         if let Some(project) = &project {
-            order = project
-                .call1(py, (epoch, sampled.coordinates().to_vec()))?
-                .extract(py)?;
+            let next = project.call1(py, (epoch, sampled.coordinates().to_vec()))?;
+            if window.is_some() {
+                (order, vertex_order, negative_scale) = next.extract(py)?;
+            } else {
+                order = next.extract(py)?;
+            }
         }
     }
     if checkpoints.next_if_eq(&n_epochs).is_some() {
@@ -1654,6 +2043,120 @@ fn _fit_modern_layout(
         (words.to_vec(), cursor, gaussian),
         history,
     ))
+}
+
+/// Initial transform coordinates from a COO query graph, with repeated
+/// edges summed as umap-learn's CSR conversion does.
+#[pyfunction]
+fn _transform_initial_embedding(
+    py: Python<'_>,
+    graph: CooComponents,
+    fitted_embedding: Vec<f32>,
+    n_components: usize,
+) -> PyResult<Vec<f32>> {
+    let ((n_rows, n_cols), row, col, data) = graph;
+    let graph = CooGraph {
+        n_rows,
+        n_cols,
+        row,
+        col,
+        data,
+    };
+    py.detach(|| initialize_summed_transform_embedding(&graph, &fitted_embedding, n_components))
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+/// Run umap-learn 0.6's modern transform epochs from initialized coordinates.
+///
+/// `components` is the pruned, sorted CSR query graph (a row per new point,
+/// a column per fitted point) and `reference` the fitted coordinates, which
+/// stay fixed. `project` owns umap-learn's random orders: called with -1
+/// before the first epoch and with each epoch but the last after it runs, it
+/// returns the candidate order over the fitted rows, the visiting order of the
+/// new rows, each new row's rank in the candidate order and the repulsive
+/// scale. `window` is the candidate window of a layout above 1,024 rows.
+#[pyfunction]
+#[pyo3(signature = (
+    components, coordinates, reference, *, optimizer, n_components, n_epochs, a, b,
+    learning_rate, repulsion_strength, negative_sample_rate, exclude_graph_neighbors,
+    transform_mode, project, window
+))]
+#[allow(clippy::too_many_arguments)]
+fn _transform_modern_layout(
+    py: Python<'_>,
+    components: CsrComponents,
+    coordinates: Vec<f32>,
+    reference: Vec<f32>,
+    optimizer: &str,
+    n_components: usize,
+    n_epochs: usize,
+    a: f64,
+    b: f64,
+    learning_rate: f64,
+    repulsion_strength: f64,
+    negative_sample_rate: f64,
+    exclude_graph_neighbors: bool,
+    transform_mode: bool,
+    project: Py<PyAny>,
+    window: usize,
+) -> PyResult<Vec<f32>> {
+    let ((n_rows, n_cols), indptr, indices, data) = components;
+    let graph = CsrGraph {
+        n_rows,
+        n_cols,
+        indptr,
+        indices,
+        data,
+    };
+    let optimizer = match optimizer {
+        "adam" => ModernOptimizer::Adam,
+        "momentum" => ModernOptimizer::Momentum,
+        _ => return Err(PyValueError::new_err("invalid modern optimizer")),
+    };
+    let config = ModernLayoutConfig {
+        optimizer,
+        n_components,
+        n_epochs,
+        learning_rate,
+        a,
+        b,
+        repulsion_strength,
+    };
+    let sampling = ModernSamplingConfig {
+        negative_sample_rate,
+        exclude_graph_neighbors,
+        negative_selection_range: 0,
+    };
+    let mut sampled = py
+        .detach(|| {
+            ModernSampledLayout::for_transform(
+                &graph,
+                coordinates,
+                reference,
+                config,
+                sampling,
+                transform_mode,
+            )
+        })
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    type Orders = (Vec<usize>, Vec<usize>, Vec<usize>, f64);
+    let (mut order, mut vertex_order, mut ranks, mut scale): Orders = project
+        .call1(py, (-1_i64, sampled.coordinates().to_vec()))?
+        .extract(py)?;
+    for epoch in 0..n_epochs {
+        py.detach(|| {
+            sampled
+                .step_transform(&order, &vertex_order, &ranks, window, scale)
+                .map(|_| ())
+        })
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        if epoch + 1 < n_epochs {
+            (order, vertex_order, ranks, scale) = project
+                .call1(py, (epoch as i64, sampled.coordinates().to_vec()))?
+                .extract(py)?;
+        }
+    }
+    Ok(sampled.into_coordinates())
 }
 
 /// Fit a fuzzy graph from dense features and one categorical label per row.
@@ -1792,7 +2295,10 @@ fn _fit_precomputed_graph_with_cutoff(
 
 /// Fit a fuzzy graph from row-major indices and distances after estimator masking.
 #[pyfunction]
-#[pyo3(signature = (indices, distances, shape, k, *, graph_options=None, sparse_precomputed=false))]
+#[pyo3(signature = (
+    indices, distances, shape, k, *, graph_options=None, sparse_precomputed=false, searched=false
+))]
+#[allow(clippy::too_many_arguments)]
 fn _fit_supplied_neighbors_graph(
     py: Python<'_>,
     indices: Vec<i32>,
@@ -1801,12 +2307,24 @@ fn _fit_supplied_neighbors_graph(
     k: usize,
     graph_options: Option<(f64, f64)>,
     sparse_precomputed: bool,
+    searched: bool,
 ) -> PyResult<CsrComponents> {
     let (n_rows, width) = shape;
     let options = parse_graph_options(graph_options)?.unwrap_or_default();
     py.detach(|| {
         if sparse_precomputed {
             return fit_sparse_precomputed_ranked_graph(&indices, &distances, shape, k, options);
+        }
+        if searched {
+            return fit_searched_neighbors_graph(
+                &indices,
+                &distances,
+                n_rows,
+                width,
+                k,
+                options,
+                f32::INFINITY,
+            );
         }
         fit_supplied_neighbors_graph(
             &indices,
@@ -2358,8 +2876,54 @@ fn _inverse_transform_dense_embedding(
     output.map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
+/// Diagnostics: reference NN-descent heaps after each stage on supplied leaves.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn _debug_nn_descent_stages(
+    py: Python<'_>,
+    training: Vec<f32>,
+    shape: (usize, usize),
+    cosine: bool,
+    size: usize,
+    rng_state: (i64, i64, i64),
+    leaves: Vec<Vec<usize>>,
+    max_candidates: usize,
+    n_iters: usize,
+) -> PyResult<Vec<DebugHeapStage>> {
+    py.detach(|| {
+        debug_nn_descent_stages(
+            &training,
+            shape.0,
+            shape.1,
+            cosine,
+            size,
+            [rng_state.0, rng_state.1, rng_state.2],
+            &leaves,
+            max_candidates,
+            n_iters,
+        )
+    })
+    .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+/// Diagnostics: the training forest's leaves, tree by tree.
+#[pyfunction]
+fn _debug_forest_leaves(
+    py: Python<'_>,
+    training: Vec<f32>,
+    shape: (usize, usize),
+    cosine: bool,
+    k: usize,
+    projection: u64,
+) -> PyResult<Vec<Vec<usize>>> {
+    py.detach(|| debug_forest_leaves(&training, shape.0, shape.1, cosine, k, projection))
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(_debug_nn_descent_stages, module)?)?;
+    module.add_function(wrap_pyfunction!(_debug_forest_leaves, module)?)?;
     module.add_function(wrap_pyfunction!(_initialize_csr_transform, module)?)?;
     module.add_function(wrap_pyfunction!(_initialize_ranked_transform, module)?)?;
     module.add_function(wrap_pyfunction!(_trustworthiness_ranked, module)?)?;
@@ -2379,6 +2943,8 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_discrete_magnitude_distance, module)?)?;
     module.add_function(wrap_pyfunction!(_support_distance, module)?)?;
     module.add_function(wrap_pyfunction!(_numeric_row_distance, module)?)?;
+    module.add_function(wrap_pyfunction!(_reference_euclidean, module)?)?;
+    module.add_function(wrap_pyfunction!(_share_label_propagation, module)?)?;
     module.add_function(wrap_pyfunction!(_feature_metric_distance, module)?)?;
     module.add_function(wrap_pyfunction!(_rank_configured_features, module)?)?;
     module.add_class::<NativeApproximateIndex>()?;
@@ -2404,6 +2970,13 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_fit_graph_embedding_with_rng, module)?)?;
     module.add_function(wrap_pyfunction!(_initialize_modern_layout, module)?)?;
     module.add_function(wrap_pyfunction!(_fit_modern_layout, module)?)?;
+    module.add_function(wrap_pyfunction!(_transform_initial_embedding, module)?)?;
+    module.add_function(wrap_pyfunction!(_transform_modern_layout, module)?)?;
+    module.add_function(wrap_pyfunction!(_label_outliers, module)?)?;
+    module.add_function(wrap_pyfunction!(_cpu_profile, module)?)?;
+    module.add_class::<NativeSparseApproximateIndex>()?;
+    module.add_class::<rinnd_backend::NativeRinndIndex>()?;
+    module.add_function(wrap_pyfunction!(_debug_modern_samples, module)?)?;
     module.add_function(wrap_pyfunction!(_recursive_part_labels, module)?)?;
     module.add_function(wrap_pyfunction!(_recursive_hub_order, module)?)?;
     module.add_function(wrap_pyfunction!(_fit_dense_categorical_graph, module)?)?;

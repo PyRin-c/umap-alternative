@@ -262,3 +262,137 @@ fn positive_ratio(numerator: f64, denominator: f64) -> f64 {
         0.0
     }
 }
+
+/// Euclidean distance of two strided `f64` rows as umap-learn 0.6's
+/// `fastmath` Numba kernel computes it when either row is not contiguous: one
+/// fused multiply-add per element, in order.
+pub fn reference_euclidean_f64_strided(x: &[f64], y: &[f64]) -> f64 {
+    let fused = crate::cpu_profile::cpu_profile().fused();
+    x.iter()
+        .zip(y)
+        .fold(0.0_f64, |sum, (&a, &b)| {
+            let delta = a - b;
+            if fused {
+                delta.mul_add(delta, sum)
+            } else {
+                sum + delta * delta
+            }
+        })
+        .sqrt()
+}
+
+/// Euclidean distance of two `f64` rows, summed in the order of umap-learn
+/// 0.6's `fastmath` Numba kernel compiled for AVX2 with FMA.
+///
+/// Blocks of 16 elements feed four 4-lane fused accumulators; a remainder of
+/// at least four elements continues in one 4-lane accumulator seeded with the
+/// reduced sum, and the last elements are fused one at a time.
+pub fn reference_euclidean_f64(x: &[f64], y: &[f64]) -> f64 {
+    let n = x.len().min(y.len());
+    if crate::cpu_profile::cpu_profile() == crate::cpu_profile::CpuProfile::Generic {
+        // Baseline x86-64: two 2-lane accumulators over blocks of four,
+        // without fused multiply-adds, then one element at a time.
+        let square = |i: usize| {
+            let delta = x[i] - y[i];
+            delta * delta
+        };
+        let block_end = n / 4 * 4;
+        let mut sum = 0.0;
+        if block_end != 0 {
+            let (mut low, mut high) = ([0.0_f64; 2], [0.0_f64; 2]);
+            for i in (0..block_end).step_by(4) {
+                for lane in 0..2 {
+                    low[lane] += square(i + lane);
+                    high[lane] += square(i + 2 + lane);
+                }
+            }
+            sum = (low[0] + high[0]) + (low[1] + high[1]);
+        }
+        for i in block_end..n {
+            sum += square(i);
+        }
+        return sum.sqrt();
+    }
+    if crate::cpu_profile::cpu_profile() == crate::cpu_profile::CpuProfile::AvxNoFma {
+        // AVX without AVX2 or FMA: four 4-lane accumulators over blocks of
+        // 16 merged in order, a 2-lane remainder seeded with the sum, then
+        // one element at a time; each square is rounded first.
+        let square = |i: usize| {
+            let delta = x[i] - y[i];
+            delta * delta
+        };
+        let mut i = 0;
+        let mut sum = 0.0;
+        if n >= 16 {
+            let mut blocks = [[0.0_f64; 4]; 4];
+            while i + 16 <= n {
+                for (j, block) in blocks.iter_mut().enumerate() {
+                    for (lane, value) in block.iter_mut().enumerate() {
+                        *value += square(i + 4 * j + lane);
+                    }
+                }
+                i += 16;
+            }
+            let merged: [f64; 4] = std::array::from_fn(|lane| {
+                ((blocks[0][lane] + blocks[1][lane]) + blocks[2][lane]) + blocks[3][lane]
+            });
+            sum = (merged[0] + merged[2]) + (merged[1] + merged[3]);
+        }
+        if n - i >= 2 {
+            let mut lanes = [sum, 0.0];
+            while i + 2 <= n {
+                lanes[0] += square(i);
+                lanes[1] += square(i + 1);
+                i += 2;
+            }
+            sum = lanes[0] + lanes[1];
+        }
+        while i < n {
+            sum += square(i);
+            i += 1;
+        }
+        return sum.sqrt();
+    }
+    // Without FMA (AVX alone), the same lanes round each square first.
+    let fma = crate::cpu_profile::cpu_profile().fused();
+    let fused = |sum: f64, i: usize| {
+        let delta = x[i] - y[i];
+        if fma {
+            delta.mul_add(delta, sum)
+        } else {
+            sum + delta * delta
+        }
+    };
+    let reduce = |lanes: [f64; 4]| (lanes[0] + lanes[2]) + (lanes[1] + lanes[3]);
+    let mut i = 0;
+    let mut sum = 0.0;
+    if n >= 16 {
+        let mut blocks = [[0.0_f64; 4]; 4];
+        while i + 16 <= n {
+            for (j, block) in blocks.iter_mut().enumerate() {
+                for (lane, value) in block.iter_mut().enumerate() {
+                    *value = fused(*value, i + 4 * j + lane);
+                }
+            }
+            i += 16;
+        }
+        sum = reduce(std::array::from_fn(|lane| {
+            (blocks[2][lane] + blocks[3][lane]) + (blocks[0][lane] + blocks[1][lane])
+        }));
+    }
+    if n - i >= 4 {
+        let mut lanes = [sum, 0.0, 0.0, 0.0];
+        while i + 4 <= n {
+            for (lane, value) in lanes.iter_mut().enumerate() {
+                *value = fused(*value, i + lane);
+            }
+            i += 4;
+        }
+        sum = reduce(lanes);
+    }
+    while i < n {
+        sum = fused(sum, i);
+        i += 1;
+    }
+    sum.sqrt()
+}

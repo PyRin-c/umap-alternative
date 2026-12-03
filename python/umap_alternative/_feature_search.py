@@ -6,7 +6,7 @@ from sklearn.metrics import pairwise_distances_chunked
 from sklearn.utils.validation import check_array
 
 from . import _native
-from .distances import _CONFIGURABLE_METRICS, _metric_parameters, named_distances
+from .distances import _CONFIGURABLE_METRICS, _metric_parameters, _numba_call, named_distances
 
 
 _PAIRWISE_ALIASES = {
@@ -89,11 +89,14 @@ class FeatureSearch:
             raise ValueError("disconnection distance must be nonnegative")
         if self.name is not None and not (issparse(training) or issparse(queries)):
             parameter, values = _metric_parameters(self.name, width, self.kwds)
+            rows = (training,) if queries is None else (training, queries)
+            single, integer_exponent = _numba_call(self.name, self.kwds, *rows)
             training_bytes = np.asarray(training, dtype=np.float64, order="C").tobytes()
             query_bytes = None if queries is None else np.asarray(queries, dtype=np.float64, order="C").tobytes()
             columns, distances, removed = _native._rank_configured_features(
                 self.name, parameter, values, training_bytes, query_bytes, width, k, cutoff,
                 None if queries is None else rank_tied_dense_distances,
+                single, integer_exponent,
             )
             return (
                 np.asarray(columns, dtype=np.int32).reshape(-1, k),
@@ -145,9 +148,129 @@ class ExactFeatureIndex:
         return indices, distances
 
 
+class RinndFeatureIndex:
+    """umap-learn 0.6's RINND index (``_RINNDIndex``) on the vendored rinnd 0.4.4 core."""
+
+    def __init__(self, data, k, metric, *, seed, n_trees, n_iters, max_candidates, normalize,
+                 input_normalized, n_jobs, angular):
+        self.data = np.ascontiguousarray(data, dtype=np.float32)
+        self.k = k
+        self.metric = metric
+        self.options = dict(
+            n_trees=n_trees, n_iters=n_iters, max_candidates=max_candidates, random_state=seed,
+            normalize=normalize, input_normalized=input_normalized, n_jobs=n_jobs,
+        )
+        # umap-learn passes angular_rp_forest here; it sets the query epsilon.
+        self.angular = angular
+        self._index = None
+        self._native_index()
+
+    def __getstate__(self):
+        return {**self.__dict__, "_index": None}
+
+    def _native_index(self):
+        if self._index is None:
+            self._index = _native.NativeRinndIndex(
+                self.data.tobytes(), self.data.shape[0], self.data.shape[1], self.metric,
+                self.k, **self.options,
+            )
+        return self._index
+
+    def training_ranks(self):
+        """Each row itself, then the first k - 1 of RINND's k neighbors."""
+        indices, distances = self._native_index().neighbor_graph()
+        n_rows = self.data.shape[0]
+        indices = np.asarray(indices, dtype=np.int32).reshape(n_rows, self.k)
+        distances = np.asarray(distances, dtype=np.float32).reshape(n_rows, self.k)
+        own = np.arange(n_rows, dtype=np.int32)[:, None]
+        return (
+            np.hstack((own, indices[:, :-1])),
+            np.hstack((np.zeros((n_rows, 1), dtype=np.float32), distances[:, :-1])),
+        )
+
+    def query(self, X, k):
+        queries = check_array(X, dtype=np.float32, order="C")
+        if queries.shape[1] != self.data.shape[1]:
+            raise ValueError("approximate query shape differs from the fitted index")
+        epsilon = 0.24 if self.angular else 0.12
+        indices, distances = self._native_index().query(
+            queries.tobytes(), queries.shape[0], k, epsilon,
+        )
+        return (
+            np.asarray(indices, dtype=np.int32).reshape(len(queries), k),
+            np.asarray(distances, dtype=np.float32).reshape(len(queries), k),
+        )
+
+
+class SparseApproximateFeatureIndex:
+    """umap-learn 0.6's sparse PyNNDescent index, rebuilt lazily from the caller's RNG state."""
+
+    def __init__(self, training, k, metric, rng, *, modern, n_threads):
+        training = training.tocsr()
+        if not training.has_sorted_indices:
+            training = training.copy()
+            training.sort_indices()
+        self.indptr = training.indptr.astype(np.int64)
+        self.indices = training.indices.astype(np.int64)
+        self.data = training.data.astype(np.float32)
+        self.shape = training.shape
+        self.k = k
+        self.metric = metric
+        self.modern = modern
+        self.n_threads = n_threads
+        algorithm, words, cursor, has_gaussian, cached_gaussian = rng.get_state()
+        self._rng_state = (words.tolist(), cursor)
+        self._index = None
+        words, cursor = self._native_index().rng_after()
+        rng.set_state((algorithm, np.asarray(words, dtype=np.uint32), cursor, has_gaussian, cached_gaussian))
+
+    def __getstate__(self):
+        return {**self.__dict__, "_index": None}
+
+    def _native_index(self):
+        if self._index is None:
+            self._index = _native.NativeSparseApproximateIndex(
+                self.indptr.tobytes(), self.indices.tobytes(), self.data.tobytes(), self.shape[1], self.k,
+                self.metric, self._rng_state, modern=self.modern, n_threads=self.n_threads,
+            )
+        return self._index
+
+    def training_ranks(self):
+        return ApproximateFeatureIndex._as_arrays(*self._native_index().training_ranks(), self.k)
+
+    def training_graph(self, graph_options):
+        return self._native_index().training_graph(graph_options)
+
+    def query(self, X, k):
+        from scipy.sparse import csr_matrix, issparse
+
+        queries = csr_matrix(X if issparse(X) else check_array(X, dtype=np.float32), dtype=np.float32)
+        if not queries.has_sorted_indices:
+            queries = queries.copy()
+            queries.sort_indices()
+        if queries.shape[1] != self.shape[1] or not 1 <= k <= self.k:
+            raise ValueError("approximate query shape or neighbor count differs from the fitted index")
+        indices, distances = self._native_index().query(
+            queries.indptr.astype(np.int64, copy=False).tobytes(),
+            queries.indices.astype(np.int64, copy=False).tobytes(),
+            queries.data.tobytes(),
+            k,
+        )
+        return ApproximateFeatureIndex._as_arrays(indices, distances, k)
+
+
 class ApproximateFeatureIndex:
-    def __init__(self, training, k, metric, seed, query_rows=None, *, rng=None):
+    def __init__(
+        self, training, k, metric, seed, query_rows=None, *, rng=None, modern=False, n_threads=1,
+        pynndescent=None,
+    ):
         self.training = training.astype(np.float32, copy=False).tobytes(order="C")
+        # umap-learn 0.6 searches with fewer trees and candidates for compatibility_layout=False.
+        self.modern = modern
+        # PyNNDescent's neighbors depend on Numba's thread count.
+        self.n_threads = n_threads
+        # (minkowski_p,) for a metric of PyNNDescent's generic path, else None.
+        self.pynndescent = pynndescent
         self.shape = training.shape
         self.k = k
         self.metric = metric
@@ -170,6 +293,10 @@ class ApproximateFeatureIndex:
             self._index = _native.NativeApproximateIndex(
                 self.training, self.shape, self.k, self.metric, self.seed,
                 rng_state=getattr(self, "_rng_state", None),
+                modern=getattr(self, "modern", False),
+                n_threads=getattr(self, "n_threads", 1),
+                pynndescent=getattr(self, "pynndescent", None) is not None,
+                minkowski_p=(getattr(self, "pynndescent", None) or (None,))[0],
             )
         return self._index
 

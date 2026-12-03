@@ -232,9 +232,11 @@ def test_forced_native_search_queries_and_pickle(metric, mode):
         np.testing.assert_array_equal(first, second)
 
 
-def test_forced_native_search_rejects_unsupported_sparse_data():
-    with pytest.raises(NotImplementedError, match="requires dense"):
-        UMAP(**BASE, force_approximation_algorithm=True).fit(csr_matrix(TRAINING))
+def test_forced_native_search_accepts_sparse_data():
+    # umap-learn's sparse PyNNDescent search is reproduced for Euclidean rows.
+    model = UMAP(**BASE, force_approximation_algorithm=True).fit(csr_matrix(TRAINING))
+    assert model.embedding_.shape == (len(TRAINING), BASE.get("n_components", 2))
+    assert np.isfinite(model.embedding_).all()
 
 
 @pytest.mark.parametrize("init", ["random", "spectral"])

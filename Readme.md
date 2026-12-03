@@ -16,7 +16,7 @@ UMAP を Rust で独立実装するリポジトリです。固定した環境で
 Python では、OS とバージョンに合う wheel を取得して `python -m pip install <wheel のファイル名>` でインストールします。Windows x64・CPython 3.10 の例です。
 
 ```powershell
-py -3.10 -m pip install ./umap_alternative-0.2.0-cp310-cp310-win_amd64.whl
+py -3.10 -m pip install ./umap_alternative-0.3.0-cp310-cp310-win_amd64.whl
 ```
 
 ```python
@@ -27,6 +27,8 @@ embedding = UMAP(n_neighbors=3, n_jobs=1, random_state=42, compatibility_layout=
 ```
 
 C/C++ アプリへの組み込みは [C ABI の使い方](crates/umap-capi/README.md)、公開版との互換性は [検証記録](reference/implementation_status.md)、配布物を作る手順は [リリース手順](docs/releasing.md) を参照してください。
+
+近似近傍探索の方式は `nearest_neighbor_backend` で指定できます。`"auto"` は、現行レイアウトで RINND パッケージが利用可能な場合に、4,096 行以上の対応する密な入力で RINND を選びます。`"pynndescent"` は近似探索に Rust の PyNNDescent 実装を使います。RINND を指定する場合は `compatibility_layout=False` と `nearest_neighbor_backend="rinnd"` を設定します。
 
 ## 開発環境
 
@@ -143,4 +145,8 @@ uv run --project reference --locked python -I reference/generate_fixture.py --ou
 
 ## ライセンス
 
-このリポジトリは MIT License で公開します。[ライセンス本文](LICENSE)
+このリポジトリの独自実装は MIT License で公開します。[ライセンス本文](LICENSE)
+
+Python の RINND バックエンドに同梱する `rinnd-core` は BSD 2-Clause License です。[ライセンス本文](vendor/rinnd-core/LICENSE)
+
+同梱版は RINND 0.4.4 をベースに、候補構築や探索木の変更を含みます。変更を含むソースを `vendor/rinnd-core` に固定し、Python wheel のビルドに使います。[上流の RINND 0.4.4](https://github.com/lmcinnes/rinnd/tree/release-0.4.4)

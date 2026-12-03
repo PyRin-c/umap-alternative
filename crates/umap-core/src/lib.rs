@@ -2,6 +2,7 @@
 
 pub mod aligned;
 pub mod approximate_neighbors;
+pub mod cpu_profile;
 pub mod density;
 pub mod densmap;
 pub mod discrete;
@@ -19,6 +20,7 @@ mod numeric;
 pub mod optimize;
 pub mod packed;
 pub mod parametric;
+pub mod recursive_labels;
 pub mod rng;
 pub mod row_distances;
 pub mod sampling;

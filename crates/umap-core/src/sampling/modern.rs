@@ -3,11 +3,14 @@
 use std::fmt;
 
 use crate::fuzzy_graph::CsrGraph;
-use crate::layout::{LayoutError, validate_csr_inputs};
+use crate::layout::{LayoutError, validate_csr_inputs, validate_csr_shape, validate_parameters};
 use crate::modern_layout::{ModernLayout, ModernLayoutConfig, ModernLayoutError, ModernOptimizer};
 use crate::rng::{Mt19937, draw_negative_seed};
 
 use super::{EdgeSamplingCursor, SamplingError, seeded_train_positive_interval};
+
+/// Layouts with more rows use umap-learn 0.6's regular (not small) epochs.
+const REGULAR_LAYOUT_ROWS: usize = 1024;
 
 /// Graph sampling parameters for the seeded serial modern layout.
 #[derive(Clone, Copy, Debug)]
@@ -101,6 +104,12 @@ pub struct ModernSampledLayout {
     positive: Vec<(usize, usize)>,
     negative: Vec<(usize, usize)>,
     negative_starts: Vec<usize>,
+    /// Candidate count: the rows of the layout, or of a transform's reference.
+    n_targets: usize,
+    /// A draw of the source's own index contributes no force (fits only).
+    skip_self: bool,
+    /// Graph-neighbor exclusion also rejects the source's own index.
+    exclude_self: bool,
 }
 
 impl ModernSampledLayout {
@@ -179,8 +188,11 @@ impl ModernSampledLayout {
         let adam_shuffle = (layout.optimizer == ModernOptimizer::Adam
             && n_rows <= sampling.negative_selection_range)
             .then(|| (0..n_rows).collect());
-        let layout_state =
+        let mut layout_state =
             ModernLayout::new(coordinates, layout).map_err(ModernSamplingError::Layout)?;
+        if n_rows > REGULAR_LAYOUT_ROWS {
+            layout_state.use_regular_epochs();
+        }
         validate_csr_inputs(
             layout_state.coordinates(),
             n_components,
@@ -199,7 +211,448 @@ impl ModernSampledLayout {
         } else {
             200
         };
-        let cutoff = max_weight / cutoff_epochs as f32;
+        let schedule = Schedule::build(
+            graph,
+            n_epochs,
+            rate,
+            max_weight / cutoff_epochs as f32,
+            coarse,
+        )?;
+        Ok(Self::assemble(
+            layout_state,
+            n_epochs,
+            sampling,
+            schedule,
+            n_rows,
+            true,
+            true,
+            adam_shuffle,
+        ))
+    }
+
+    /// Place new rows against a fixed fitted layout, as umap-learn 0.6's
+    /// transform does. `graph` has a row per new point and a column per
+    /// fitted point, with sorted rows that already omit the weak
+    /// memberships. The caller supplies every epoch's candidate order,
+    /// visiting order and source ranks ([`Self::step_transform`]).
+    ///
+    /// umap-learn tells a transform apart by its row count: with as many new
+    /// rows as fitted ones (`transform_mode` false), its graph-neighbor
+    /// exclusion also rejects a candidate whose index equals the source's.
+    pub fn for_transform(
+        graph: &CsrGraph,
+        coordinates: Vec<f32>,
+        reference: Vec<f32>,
+        layout: ModernLayoutConfig,
+        sampling: ModernSamplingConfig,
+        transform_mode: bool,
+    ) -> Result<Self, ModernSamplingError> {
+        let (n_rows, n_cols) = (graph.n_rows, graph.n_cols);
+        for count in [n_rows, n_cols] {
+            if count == 0 || count > i32::MAX as usize {
+                return Err(ModernSamplingError::InvalidVertexCount(count));
+            }
+        }
+        let rate = sampling.negative_sample_rate;
+        if !rate.is_finite() || rate < 0.0 {
+            return Err(ModernSamplingError::Schedule(
+                SamplingError::InvalidNegativeSampleRate { rate },
+            ));
+        }
+        let components = layout.n_components;
+        let shape_error = || {
+            ModernSamplingError::Graph(LayoutError::InvalidGraphShape {
+                n_rows,
+                n_cols,
+                indptr: graph.indptr.len(),
+                indices: graph.indices.len(),
+                data: graph.data.len(),
+            })
+        };
+        if components == 0
+            || n_rows.checked_mul(components) != Some(coordinates.len())
+            || n_cols.checked_mul(components) != Some(reference.len())
+            || graph.indptr.last().copied() != Some(graph.indices.len())
+        {
+            return Err(shape_error());
+        }
+        validate_csr_shape(graph).map_err(ModernSamplingError::Graph)?;
+        validate_parameters(layout.a, layout.b, layout.learning_rate)
+            .map_err(ModernSamplingError::Graph)?;
+        for row in 0..n_rows {
+            let (start, end) = (graph.indptr[row], graph.indptr[row + 1]);
+            if start > end || end > graph.indices.len() {
+                return Err(shape_error());
+            }
+            let columns = &graph.indices[start..end];
+            if columns.iter().any(|&column| column >= n_cols)
+                || columns.windows(2).any(|pair| pair[0] >= pair[1])
+                || graph.data[start..end]
+                    .iter()
+                    .any(|weight| !weight.is_finite() || !(0.0..=1.0).contains(weight))
+            {
+                return Err(shape_error());
+            }
+        }
+        let mut layout_state = ModernLayout::with_reference(coordinates, reference, layout)
+            .map_err(ModernSamplingError::Layout)?;
+        if n_rows > REGULAR_LAYOUT_ROWS {
+            layout_state.use_regular_epochs();
+        }
+        let schedule = Schedule::build(graph, layout.n_epochs, rate, 0.0, false)?;
+        Ok(Self::assemble(
+            layout_state,
+            layout.n_epochs,
+            sampling,
+            schedule,
+            n_cols,
+            false,
+            !transform_mode,
+            None,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        layout: ModernLayout,
+        n_epochs: usize,
+        sampling: ModernSamplingConfig,
+        schedule: Schedule,
+        n_targets: usize,
+        skip_self: bool,
+        exclude_self: bool,
+        adam_shuffle: Option<Vec<usize>>,
+    ) -> Self {
+        let n_rows = schedule.indptr.len() - 1;
+        let n_components = layout.config().n_components;
+        Self {
+            layout,
+            n_epochs,
+            n_components,
+            sampling,
+            indptr: schedule.indptr,
+            indices: schedule.indices,
+            coarse_ordinals: schedule.coarse_ordinals,
+            pending_cursors: schedule.cursors.clone(),
+            cursors: schedule.cursors,
+            shuffled: (0..n_rows).collect(),
+            adam_shuffle,
+            projection: Vec::new(),
+            direction: Vec::new(),
+            ambiguous_projection: false,
+            positive: Vec::new(),
+            negative: Vec::new(),
+            negative_starts: Vec::new(),
+            n_targets,
+            skip_self,
+            exclude_self,
+        }
+    }
+
+    pub fn coordinates(&self) -> &[f32] {
+        self.layout.coordinates()
+    }
+
+    pub fn into_coordinates(self) -> Vec<f32> {
+        self.layout.into_coordinates()
+    }
+
+    pub fn next_epoch(&self) -> usize {
+        self.layout.next_epoch()
+    }
+
+    /// Dispatch and apply one epoch, then prepare the next candidate order.
+    ///
+    /// Keep the same RNG and its Gaussian cache from initialization to the
+    /// final epoch. A rejected epoch preserves the layout, schedules, RNG and
+    /// Gaussian cache. Self draws consume a slot and contribute no force.
+    pub fn step(
+        &mut self,
+        caller_rng: &mut Mt19937,
+        gaussian_cache: &mut Option<f64>,
+    ) -> Result<ModernEpoch<'_>, ModernSamplingError> {
+        self.apply_epoch(None, None)?;
+        let n_rows = self.shuffled.len();
+        // Full-range Adam shuffles two independent orders each epoch. The
+        // second order supplies the next epoch's negative candidates.
+        if let Some(order) = &mut self.adam_shuffle {
+            shuffle(order, caller_rng);
+        }
+        shuffle(&mut self.shuffled, caller_rng);
+        if n_rows > self.sampling.negative_selection_range {
+            self.ambiguous_projection = project_vertices(
+                self.layout.coordinates(),
+                self.n_components,
+                caller_rng,
+                gaussian_cache,
+                &mut self.direction,
+                &mut self.projection,
+            );
+        }
+        Ok(self.epoch_result())
+    }
+
+    /// Dispatch an epoch using a vertex permutation supplied by the caller.
+    /// This supports NumPy's projection sort, including ties.
+    pub fn step_with_candidate_order(
+        &mut self,
+        order: &[usize],
+    ) -> Result<ModernEpoch<'_>, ModernSamplingError> {
+        let n_rows = self.shuffled.len();
+        if order.len() != n_rows {
+            return Err(ModernSamplingError::InvalidCandidateOrder);
+        }
+        let mut seen = vec![false; n_rows];
+        for &vertex in order {
+            if vertex >= n_rows || std::mem::replace(&mut seen[vertex], true) {
+                return Err(ModernSamplingError::InvalidCandidateOrder);
+            }
+        }
+        self.apply_epoch(Some(order), None)?;
+        Ok(self.epoch_result())
+    }
+
+    /// Dispatch a regular epoch that draws each source's negatives from a
+    /// window of `range` vertices of `order` centered on the source's rank,
+    /// as umap-learn 0.6 does when its vertex count exceeds
+    /// `negative_selection_range`. `vertex_order` is the epoch's visiting
+    /// order and `negative_scale` multiplies the repulsive coefficient.
+    pub fn step_with_candidate_window(
+        &mut self,
+        order: &[usize],
+        vertex_order: &[usize],
+        range: usize,
+        negative_scale: f64,
+    ) -> Result<ModernEpoch<'_>, ModernSamplingError> {
+        let n_rows = self.shuffled.len();
+        let ranks = rank_permutation(order, n_rows)?;
+        rank_permutation(vertex_order, n_rows)?;
+        if range == 0 || range > n_rows || !negative_scale.is_finite() || negative_scale < 0.0 {
+            return Err(ModernSamplingError::InvalidCandidateOrder);
+        }
+        self.layout.set_negative_scale(negative_scale);
+        self.apply_epoch(
+            Some(order),
+            Some(CandidateWindow {
+                range,
+                ranks: &ranks,
+                vertex_order,
+            }),
+        )?;
+        Ok(self.epoch_result())
+    }
+
+    /// Dispatch a transform epoch. `order` is umap-learn's candidate order
+    /// over the reference rows, `vertex_order` the visiting order of the new
+    /// rows and `ranks` each new row's rank in `order`. A layout of more than
+    /// 1,024 rows draws from windows of `range` candidates around the ranks;
+    /// a smaller one draws from the whole order and ignores the ranks.
+    pub fn step_transform(
+        &mut self,
+        order: &[usize],
+        vertex_order: &[usize],
+        ranks: &[usize],
+        range: usize,
+        negative_scale: f64,
+    ) -> Result<ModernEpoch<'_>, ModernSamplingError> {
+        let n_rows = self.shuffled.len();
+        let n_targets = self.n_targets;
+        rank_permutation(order, n_targets)?;
+        rank_permutation(vertex_order, n_rows)?;
+        // Without a projection umap-learn keeps the ranks 0..n_rows, which can
+        // pass the reference size; the window then starts at zero.
+        if ranks.len() != n_rows
+            || range == 0
+            || range > n_targets
+            || !negative_scale.is_finite()
+            || negative_scale < 0.0
+        {
+            return Err(ModernSamplingError::InvalidCandidateOrder);
+        }
+        if n_rows > REGULAR_LAYOUT_ROWS {
+            self.layout.set_negative_scale(negative_scale);
+            self.apply_epoch(
+                Some(order),
+                Some(CandidateWindow {
+                    range,
+                    ranks,
+                    vertex_order,
+                }),
+            )?;
+        } else {
+            self.apply_epoch(Some(order), None)?;
+        }
+        Ok(self.epoch_result())
+    }
+
+    fn apply_epoch(
+        &mut self,
+        supplied_order: Option<&[usize]>,
+        window: Option<CandidateWindow<'_>>,
+    ) -> Result<(), ModernSamplingError> {
+        let epoch = self.next_epoch();
+        if epoch == self.n_epochs {
+            return Err(ModernSamplingError::Layout(ModernLayoutError::EpochLimit));
+        }
+        self.positive.clear();
+        self.negative.clear();
+        self.negative_starts.clear();
+        self.pending_cursors.clone_from(&self.cursors);
+        let n_rows = self.shuffled.len();
+        let n_targets = self.n_targets;
+        let exclude = self.sampling.exclude_graph_neighbors;
+        let exclude_self = self.exclude_self;
+        for (head, span) in self.indptr.windows(2).enumerate() {
+            let neighbors = &self.indices[span[0]..span[1]];
+            let all_excluded = exclude
+                && neighbors.len()
+                    - usize::from(exclude_self && neighbors.binary_search(&head).is_ok())
+                    + usize::from(exclude_self)
+                    == n_targets;
+            for (offset, &tail) in neighbors.iter().enumerate() {
+                let edge = span[0] + offset;
+                let cursor = &mut self.pending_cursors[edge];
+                if !cursor
+                    .positive_due(epoch as f64)
+                    .map_err(ModernSamplingError::Schedule)?
+                {
+                    continue;
+                }
+                self.positive.push((head, tail));
+                self.negative_starts.push(self.negative.len());
+                if self.sampling.negative_sample_rate == 0.0 || all_excluded {
+                    continue;
+                }
+                let count = cursor
+                    .take_negative_samples_fused(epoch as f64)
+                    .map_err(ModernSamplingError::Schedule)?;
+                if count == 0 {
+                    continue;
+                }
+
+                if supplied_order.is_none() && self.ambiguous_projection {
+                    return Err(ModernSamplingError::AmbiguousProjection { epoch });
+                }
+                self.negative
+                    .try_reserve(count)
+                    .map_err(|_| ModernSamplingError::SampleCapacity)?;
+                let ordinal = self
+                    .coarse_ordinals
+                    .as_ref()
+                    .map_or(edge, |ordinals| ordinals[edge]);
+                let excluded = |target: usize| {
+                    exclude
+                        && ((exclude_self && head == target)
+                            || neighbors.binary_search(&target).is_ok())
+                };
+                let skip_self = self.skip_self;
+                if let (Some(window), Some(order)) = (&window, supplied_order) {
+                    let range_start = window.ranks[head]
+                        .saturating_sub(window.range / 2)
+                        .min(n_targets - window.range);
+                    for draw in 0..count {
+                        let offset = (ordinal as u128 * (epoch + 1 + draw) as u128
+                            % window.range as u128) as usize;
+                        let target = order[range_start + offset];
+                        if excluded(target) {
+                            continue;
+                        }
+                        if !skip_self || head != target {
+                            self.negative.push((head, target));
+                        }
+                    }
+                    continue;
+                }
+                let start = (ordinal as u128 * (epoch as u128 + 1) % n_targets as u128) as usize;
+                // The small layout retries an excluded candidate at the next
+                // rank; the regular one gives up that sample.
+                let regular = n_rows > REGULAR_LAYOUT_ROWS;
+                let stride = if exclude && !regular {
+                    1
+                } else {
+                    ordinal % n_targets
+                };
+                let mut position = start;
+                let mut remaining = count;
+                while remaining != 0 {
+                    let target = if let Some(order) = supplied_order {
+                        order[position]
+                    } else if self.projection.is_empty() {
+                        self.shuffled[position]
+                    } else {
+                        self.projection[position].vertex
+                    };
+                    position = (position + stride) % n_targets;
+                    if excluded(target) {
+                        if regular {
+                            remaining -= 1;
+                        }
+                        continue;
+                    }
+                    remaining -= 1;
+                    if !skip_self || head != target {
+                        self.negative.push((head, target));
+                    }
+                }
+            }
+        }
+        self.negative_starts.push(self.negative.len());
+        let vertex_order = window
+            .as_ref()
+            .map_or(&self.shuffled[..], |w| w.vertex_order);
+        self.layout
+            .step_scheduled(
+                &self.positive,
+                &self.negative,
+                &self.negative_starts,
+                vertex_order,
+            )
+            .map_err(ModernSamplingError::Layout)?;
+        std::mem::swap(&mut self.cursors, &mut self.pending_cursors);
+        Ok(())
+    }
+
+    fn epoch_result(&self) -> ModernEpoch<'_> {
+        ModernEpoch {
+            positive: &self.positive,
+            negative: &self.negative,
+            coordinates: self.layout.coordinates(),
+        }
+    }
+}
+
+fn shuffle(vertices: &mut [usize], rng: &mut Mt19937) {
+    for i in (1..vertices.len()).rev() {
+        let mask = (i + 1).next_power_of_two() - 1;
+        let j = loop {
+            let candidate = rng.next_u32() as usize & mask;
+            if candidate <= i {
+                break candidate;
+            }
+        };
+        vertices.swap(i, j);
+    }
+}
+
+/// Retained edges with their sampling cursors, in CSR order.
+struct Schedule {
+    indptr: Vec<usize>,
+    indices: Vec<usize>,
+    coarse_ordinals: Option<Vec<usize>>,
+    cursors: Vec<EdgeSamplingCursor>,
+}
+
+impl Schedule {
+    /// Keep each edge of at least `cutoff` (and above zero) membership.
+    fn build(
+        graph: &CsrGraph,
+        n_epochs: usize,
+        rate: f64,
+        cutoff: f32,
+        coarse: bool,
+    ) -> Result<Self, ModernSamplingError> {
+        let n_rows = graph.n_rows;
+        let max_weight = graph.data.iter().copied().fold(0.0_f32, f32::max);
         let mut indptr = Vec::with_capacity(n_rows + 1);
         let mut indices = Vec::new();
         let mut coarse_ordinals = coarse.then(Vec::new);
@@ -238,189 +691,35 @@ impl ModernSampledLayout {
             }
             indptr.push(indices.len());
         }
-
         Ok(Self {
-            layout: layout_state,
-            n_epochs,
-            n_components,
-            sampling,
             indptr,
             indices,
             coarse_ordinals,
-            pending_cursors: cursors.clone(),
             cursors,
-            shuffled: (0..n_rows).collect(),
-            adam_shuffle,
-            projection: Vec::new(),
-            direction: Vec::new(),
-            ambiguous_projection: false,
-            positive: Vec::new(),
-            negative: Vec::new(),
-            negative_starts: Vec::new(),
         })
-    }
-
-    pub fn coordinates(&self) -> &[f32] {
-        self.layout.coordinates()
-    }
-
-    pub fn into_coordinates(self) -> Vec<f32> {
-        self.layout.into_coordinates()
-    }
-
-    pub fn next_epoch(&self) -> usize {
-        self.layout.next_epoch()
-    }
-
-    /// Dispatch and apply one epoch, then prepare the next candidate order.
-    ///
-    /// Keep the same RNG and its Gaussian cache from initialization to the
-    /// final epoch. A rejected epoch preserves the layout, schedules, RNG and
-    /// Gaussian cache. Self draws consume a slot and contribute no force.
-    pub fn step(
-        &mut self,
-        caller_rng: &mut Mt19937,
-        gaussian_cache: &mut Option<f64>,
-    ) -> Result<ModernEpoch<'_>, ModernSamplingError> {
-        self.apply_epoch(None)?;
-        let n_rows = self.shuffled.len();
-        // Full-range Adam shuffles two independent orders each epoch. The
-        // second order supplies the next epoch's negative candidates.
-        if let Some(order) = &mut self.adam_shuffle {
-            shuffle(order, caller_rng);
-        }
-        shuffle(&mut self.shuffled, caller_rng);
-        if n_rows > self.sampling.negative_selection_range {
-            self.ambiguous_projection = project_vertices(
-                self.layout.coordinates(),
-                self.n_components,
-                caller_rng,
-                gaussian_cache,
-                &mut self.direction,
-                &mut self.projection,
-            );
-        }
-        Ok(self.epoch_result())
-    }
-
-    /// Dispatch an epoch using a vertex permutation supplied by the caller.
-    /// This supports NumPy's projection sort, including ties.
-    pub fn step_with_candidate_order(
-        &mut self,
-        order: &[usize],
-    ) -> Result<ModernEpoch<'_>, ModernSamplingError> {
-        let n_rows = self.shuffled.len();
-        if order.len() != n_rows {
-            return Err(ModernSamplingError::InvalidCandidateOrder);
-        }
-        let mut seen = vec![false; n_rows];
-        for &vertex in order {
-            if vertex >= n_rows || std::mem::replace(&mut seen[vertex], true) {
-                return Err(ModernSamplingError::InvalidCandidateOrder);
-            }
-        }
-        self.apply_epoch(Some(order))?;
-        Ok(self.epoch_result())
-    }
-
-    fn apply_epoch(&mut self, supplied_order: Option<&[usize]>) -> Result<(), ModernSamplingError> {
-        let epoch = self.next_epoch();
-        if epoch == self.n_epochs {
-            return Err(ModernSamplingError::Layout(ModernLayoutError::EpochLimit));
-        }
-        self.positive.clear();
-        self.negative.clear();
-        self.negative_starts.clear();
-        self.pending_cursors.clone_from(&self.cursors);
-        let n_rows = self.shuffled.len();
-        let exclude = self.sampling.exclude_graph_neighbors;
-        for (head, span) in self.indptr.windows(2).enumerate() {
-            let neighbors = &self.indices[span[0]..span[1]];
-            let all_excluded = exclude
-                && neighbors.len() - usize::from(neighbors.binary_search(&head).is_ok())
-                    == n_rows - 1;
-            for (offset, &tail) in neighbors.iter().enumerate() {
-                let edge = span[0] + offset;
-                let cursor = &mut self.pending_cursors[edge];
-                if !cursor
-                    .positive_due(epoch as f64)
-                    .map_err(ModernSamplingError::Schedule)?
-                {
-                    continue;
-                }
-                self.positive.push((head, tail));
-                self.negative_starts.push(self.negative.len());
-                if self.sampling.negative_sample_rate == 0.0 || all_excluded {
-                    continue;
-                }
-                let count = cursor
-                    .take_negative_samples(epoch as f64)
-                    .map_err(ModernSamplingError::Schedule)?;
-                if count == 0 {
-                    continue;
-                }
-
-                if supplied_order.is_none() && self.ambiguous_projection {
-                    return Err(ModernSamplingError::AmbiguousProjection { epoch });
-                }
-                self.negative
-                    .try_reserve(count)
-                    .map_err(|_| ModernSamplingError::SampleCapacity)?;
-                let ordinal = self
-                    .coarse_ordinals
-                    .as_ref()
-                    .map_or(edge, |ordinals| ordinals[edge]);
-                let start = (ordinal as u128 * (epoch as u128 + 1) % n_rows as u128) as usize;
-                let stride = if exclude { 1 } else { ordinal % n_rows };
-                let mut position = start;
-                let mut remaining = count;
-                while remaining != 0 {
-                    let target = if let Some(order) = supplied_order {
-                        order[position]
-                    } else if self.projection.is_empty() {
-                        self.shuffled[position]
-                    } else {
-                        self.projection[position].vertex
-                    };
-                    position = (position + stride) % n_rows;
-                    if exclude && (head == target || neighbors.binary_search(&target).is_ok()) {
-                        continue;
-                    }
-                    remaining -= 1;
-                    if head != target {
-                        self.negative.push((head, target));
-                    }
-                }
-            }
-        }
-        self.negative_starts.push(self.negative.len());
-        self.layout
-            .step_scheduled(&self.positive, &self.negative, &self.negative_starts)
-            .map_err(ModernSamplingError::Layout)?;
-        std::mem::swap(&mut self.cursors, &mut self.pending_cursors);
-        Ok(())
-    }
-
-    fn epoch_result(&self) -> ModernEpoch<'_> {
-        ModernEpoch {
-            positive: &self.positive,
-            negative: &self.negative,
-            coordinates: self.layout.coordinates(),
-        }
     }
 }
 
-fn shuffle(vertices: &mut [usize], rng: &mut Mt19937) {
-    for i in (1..vertices.len()).rev() {
-        let mask = (i + 1).next_power_of_two() - 1;
-        let j = loop {
-            let candidate = rng.next_u32() as usize & mask;
-            if candidate <= i {
-                break candidate;
-            }
-        };
-        vertices.swap(i, j);
+/// A regular epoch's projection window over the candidate order.
+struct CandidateWindow<'a> {
+    range: usize,
+    ranks: &'a [usize],
+    vertex_order: &'a [usize],
+}
+
+/// The rank of every vertex in `order`, which must be a vertex permutation.
+fn rank_permutation(order: &[usize], n_rows: usize) -> Result<Vec<usize>, ModernSamplingError> {
+    if order.len() != n_rows {
+        return Err(ModernSamplingError::InvalidCandidateOrder);
     }
+    let mut ranks = vec![usize::MAX; n_rows];
+    for (rank, &vertex) in order.iter().enumerate() {
+        if vertex >= n_rows || ranks[vertex] != usize::MAX {
+            return Err(ModernSamplingError::InvalidCandidateOrder);
+        }
+        ranks[vertex] = rank;
+    }
+    Ok(ranks)
 }
 
 struct ProjectionKey {

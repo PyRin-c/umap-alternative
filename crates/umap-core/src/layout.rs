@@ -237,20 +237,41 @@ pub(crate) enum DistanceReduction {
     SeededCompatibility,
 }
 
+// The update kernels are `#[inline(always)]` so that their FMA builds (see
+// `fma_kernels_available`) compile `f32::mul_add` to a fused instruction
+// instead of a call to the C runtime's `fmaf`. Both round once, so the
+// results are bit-identical; only the call overhead differs.
 impl DistanceReduction {
+    #[inline(always)]
     pub(crate) fn squared(self, left: &[f32], right: &[f32]) -> f32 {
         if let ([lx, ly], [rx, ry]) = (left, right) {
             return squared_delta_2d(lx - rx, ly - ry);
+        }
+        let profile = crate::cpu_profile::cpu_profile();
+        if matches!(self, Self::SeededCompatibility)
+            && profile == crate::cpu_profile::CpuProfile::Generic
+        {
+            // Baseline x86-64 vectorizes the compatibility kernel's sum in
+            // two 4-lane accumulators over blocks of eight, without FMA.
+            return crate::cpu_profile::narrow_reduction(left.len(), 0.0, |i, sum| {
+                let difference = left[i] - right[i];
+                sum + difference * difference
+            });
         }
         let (initial, left, right) = match self {
             Self::Sequential => (0.0, left, right),
             Self::SeededCompatibility => compatibility_distance_prefix(left, right),
         };
+        let fused = profile.fused();
         left.iter()
             .zip(right)
             .fold(initial, |sum, (&left, &right)| {
                 let difference = left - right;
-                difference.mul_add(difference, sum)
+                if fused {
+                    difference.mul_add(difference, sum)
+                } else {
+                    sum + difference * difference
+                }
             })
     }
 }
@@ -258,12 +279,18 @@ impl DistanceReduction {
 #[inline(always)]
 pub(crate) fn squared_delta_2d(dx: f32, dy: f32) -> f32 {
     // The first coordinate starts from zero, so its square has the same
-    // rounding as a fused multiply-add with a zero accumulator.
-    dy.mul_add(dy, dx * dx)
+    // rounding as a fused multiply-add with a zero accumulator. Without FMA
+    // (generic x86-64), Numba rounds the second product separately.
+    if crate::cpu_profile::cpu_profile().fused() {
+        dy.mul_add(dy, dx * dx)
+    } else {
+        dx * dx + dy * dy
+    }
 }
 
 // This order reproduces isolated-edge compatibility fits from the Windows
 // x86-64 wheel. The scalar remainder is folded by DistanceReduction::squared.
+#[inline(always)]
 fn compatibility_distance_prefix<'a>(
     left: &'a [f32],
     right: &'a [f32],
@@ -287,20 +314,27 @@ fn compatibility_distance_prefix<'a>(
     (sum, left, right)
 }
 
+#[inline(always)]
 fn accumulate_squared_lanes<const N: usize>(
     left: &[[f32; N]],
     right: &[[f32; N]],
     mut lanes: [f32; N],
 ) -> [f32; N] {
+    let fused = crate::cpu_profile::cpu_profile().fused();
     for (left, right) in left.iter().zip(right) {
         for i in 0..N {
             let difference = left[i] - right[i];
-            lanes[i] = difference.mul_add(difference, lanes[i]);
+            lanes[i] = if fused {
+                difference.mul_add(difference, lanes[i])
+            } else {
+                lanes[i] + difference * difference
+            };
         }
     }
     lanes
 }
 
+#[inline(always)]
 fn reduce_four_lanes(lanes: [f32; 4]) -> f32 {
     (lanes[0] + lanes[2]) + (lanes[1] + lanes[3])
 }
@@ -364,6 +398,28 @@ fn attractive_update_pair_with_distance(
     let (a, b, learning_rate) = (a.into(), b.into(), learning_rate.into());
     validate_parameters(a, b, learning_rate)?;
 
+    attractive_pair_kernel(
+        head,
+        tail,
+        a,
+        b,
+        learning_rate,
+        distance_reduction,
+        density_scale,
+    )
+}
+
+// The caller has checked the endpoint shapes and the layout parameters.
+#[inline(always)]
+fn attractive_pair_kernel(
+    head: &mut [f32],
+    tail: &mut [f32],
+    a: f64,
+    b: f64,
+    learning_rate: f64,
+    distance_reduction: DistanceReduction,
+    density_scale: impl FnOnce(f64, f64) -> Result<Option<f64>, LayoutError>,
+) -> Result<(), LayoutError> {
     let distance = distance_reduction.squared(head, tail);
     let Some((gradient_scale, affinity)) =
         attractive_scale(head, tail, distance, a, b, learning_rate)?
@@ -385,6 +441,44 @@ fn attractive_update_pair_with_distance(
             (f64::from(tail) - displacement) as f32,
         )
     };
+    write_pair_update(head, tail, updated_endpoints)
+}
+
+/// Widest endpoint whose new coordinates are staged on the stack.
+const STAGED_COMPONENTS: usize = 64;
+
+// Compute every new coordinate once, then write both endpoints only if all
+// of them are finite. Wider endpoints validate in a first pass instead.
+#[inline(always)]
+fn write_pair_update(
+    head: &mut [f32],
+    tail: &mut [f32],
+    updated_endpoints: impl Fn(f32, f32) -> (f32, f32),
+) -> Result<(), LayoutError> {
+    let n_components = head.len();
+    if n_components <= STAGED_COMPONENTS {
+        let mut staged_head = [0.0_f32; STAGED_COMPONENTS];
+        let mut staged_tail = [0.0_f32; STAGED_COMPONENTS];
+        let staged_head = &mut staged_head[..n_components];
+        let staged_tail = &mut staged_tail[..n_components];
+        let mut finite = true;
+        for (((&head, &tail), new_head), new_tail) in head
+            .iter()
+            .zip(tail.iter())
+            .zip(staged_head.iter_mut())
+            .zip(staged_tail.iter_mut())
+        {
+            (*new_head, *new_tail) = updated_endpoints(head, tail);
+            finite &= new_head.is_finite() & new_tail.is_finite();
+        }
+        if !finite {
+            return Err(first_non_finite_pair(staged_head, staged_tail));
+        }
+        head.copy_from_slice(staged_head);
+        tail.copy_from_slice(staged_tail);
+        return Ok(());
+    }
+
     for (component, (&head_value, &tail_value)) in head.iter().zip(tail.iter()).enumerate() {
         let (new_head, new_tail) = updated_endpoints(head_value, tail_value);
 
@@ -409,6 +503,30 @@ fn attractive_update_pair_with_distance(
     }
 
     Ok(())
+}
+
+// Report the first non-finite coordinate, checking the head before the tail
+// at each component.
+#[cold]
+#[inline(never)]
+fn first_non_finite_pair(new_head: &[f32], new_tail: &[f32]) -> LayoutError {
+    for (component, (&head, &tail)) in new_head.iter().zip(new_tail).enumerate() {
+        if !head.is_finite() {
+            return LayoutError::NonFiniteUpdate {
+                endpoint: "head",
+                component,
+                value: head,
+            };
+        }
+        if !tail.is_finite() {
+            return LayoutError::NonFiniteUpdate {
+                endpoint: "tail",
+                component,
+                value: tail,
+            };
+        }
+    }
+    unreachable!("a staged coordinate was reported as non-finite")
 }
 
 // The held-out optimizer owns the query buffer. Shapes and parameters have
@@ -441,6 +559,7 @@ pub(crate) fn attractive_update_fixed_tail(
     Ok(())
 }
 
+#[inline(always)]
 fn attractive_scale(
     head: &[f32],
     tail: &[f32],
@@ -450,14 +569,7 @@ fn attractive_scale(
     learning_rate: f64,
 ) -> Result<Option<(f64, f64)>, LayoutError> {
     if !distance_squared.is_finite() {
-        // A non-finite coordinate propagates through the distance. Check the
-        // endpoints here to distinguish invalid input from distance overflow.
-        validate_endpoint(head, "head")?;
-        validate_endpoint(tail, "tail")?;
-        return Err(LayoutError::NonFiniteArithmetic {
-            quantity: "squared distance",
-            value: distance_squared,
-        });
+        return Err(non_finite_attractive_distance(head, tail, distance_squared));
     }
 
     // At zero distance the derivative expression contains q^(b - 1), which
@@ -467,30 +579,72 @@ fn attractive_scale(
         return Ok(None);
     }
 
+    // Every quantity is computed before one combined check. The expressions
+    // have no side effects, so the cold path reports the same first failure
+    // as checking each quantity in turn.
     let distance_squared = f64::from(distance_squared);
     let distance_power_b = distance_squared.powf(b);
-    if !distance_power_b.is_finite() {
-        return Err(LayoutError::NonFiniteArithmetic {
-            quantity: "distance power",
-            value: distance_power_b as f32,
-        });
-    }
     let denominator = 1.0 + a * distance_power_b;
-    if !denominator.is_finite() || denominator <= 0.0 {
-        return Err(LayoutError::NonFiniteArithmetic {
-            quantity: "objective denominator",
-            value: denominator as f32,
-        });
-    }
     let gradient_scale = (2.0 * a * b * distance_squared.powf(b - 1.0)) / denominator;
-    if !gradient_scale.is_finite() {
-        return Err(LayoutError::NonFiniteArithmetic {
-            quantity: "gradient scale",
-            value: gradient_scale as f32,
-        });
+    if !(distance_power_b.is_finite()
+        & denominator.is_finite()
+        & (denominator > 0.0)
+        & gradient_scale.is_finite())
+    {
+        return Err(attractive_arithmetic_error(
+            distance_power_b,
+            denominator,
+            gradient_scale,
+        ));
     }
 
     Ok(Some((gradient_scale, denominator.recip())))
+}
+
+// A non-finite coordinate propagates through the distance. Check the
+// endpoints here to distinguish invalid input from distance overflow.
+#[cold]
+#[inline(never)]
+fn non_finite_attractive_distance(
+    head: &[f32],
+    tail: &[f32],
+    distance_squared: f32,
+) -> LayoutError {
+    if let Err(error) = validate_endpoint(head, "head") {
+        return error;
+    }
+    if let Err(error) = validate_endpoint(tail, "tail") {
+        return error;
+    }
+    LayoutError::NonFiniteArithmetic {
+        quantity: "squared distance",
+        value: distance_squared,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn attractive_arithmetic_error(
+    distance_power_b: f64,
+    denominator: f64,
+    gradient_scale: f64,
+) -> LayoutError {
+    if !distance_power_b.is_finite() {
+        LayoutError::NonFiniteArithmetic {
+            quantity: "distance power",
+            value: distance_power_b as f32,
+        }
+    } else if !denominator.is_finite() || denominator <= 0.0 {
+        LayoutError::NonFiniteArithmetic {
+            quantity: "objective denominator",
+            value: denominator as f32,
+        }
+    } else {
+        LayoutError::NonFiniteArithmetic {
+            quantity: "gradient scale",
+            value: gradient_scale as f32,
+        }
+    }
 }
 
 /// Apply one one-sided negative-example update to a current endpoint.
@@ -577,6 +731,7 @@ pub(crate) fn negative_example_update_with_distance(
 
 // The caller has checked the shape, coordinates and parameters. The kernel
 // still checks the arithmetic and validates every new coordinate before writing.
+#[inline(always)]
 pub(crate) fn negative_update_fixed_tail(
     current: &mut [f32],
     other: &[f32],
@@ -597,6 +752,7 @@ pub(crate) fn negative_update_fixed_tail(
     )
 }
 
+#[inline(always)]
 fn apply_negative_update(
     current: &mut [f32],
     other: &[f32],
@@ -617,45 +773,29 @@ fn apply_negative_update(
         return Ok(());
     }
 
+    // As in `attractive_scale`, compute every quantity before one combined
+    // check; the cold path reports the first failure in the original order.
     let distance_squared = f64::from(distance_squared);
     let distance_power_b = distance_squared.powf(b);
-    if !distance_power_b.is_finite() {
-        return Err(LayoutError::NonFiniteArithmetic {
-            quantity: "distance power",
-            value: distance_power_b as f32,
-        });
-    }
-
     let objective_denominator = 1.0 + a * distance_power_b;
-    if !objective_denominator.is_finite() || objective_denominator <= 0.0 {
-        return Err(LayoutError::NonFiniteArithmetic {
-            quantity: "objective denominator",
-            value: objective_denominator as f32,
-        });
-    }
-
     let distance_denominator = (0.001 + distance_squared) * objective_denominator;
-    if !distance_denominator.is_finite() || distance_denominator <= 0.0 {
-        return Err(LayoutError::NonFiniteArithmetic {
-            quantity: "negative-example denominator",
-            value: distance_denominator as f32,
-        });
-    }
-
     let numerator = 2.0 * repulsion_strength * b;
-    if !numerator.is_finite() {
-        return Err(LayoutError::NonFiniteArithmetic {
-            quantity: "negative-example numerator",
-            value: numerator as f32,
-        });
-    }
-
     let gradient_scale = numerator / distance_denominator;
-    if !gradient_scale.is_finite() {
-        return Err(LayoutError::NonFiniteArithmetic {
-            quantity: "negative-example gradient scale",
-            value: gradient_scale as f32,
-        });
+    if !(distance_power_b.is_finite()
+        & objective_denominator.is_finite()
+        & (objective_denominator > 0.0)
+        & distance_denominator.is_finite()
+        & (distance_denominator > 0.0)
+        & numerator.is_finite()
+        & gradient_scale.is_finite())
+    {
+        return Err(negative_arithmetic_error(
+            distance_power_b,
+            objective_denominator,
+            distance_denominator,
+            numerator,
+            gradient_scale,
+        ));
     }
 
     let updated_coordinate = |current: f32, other: f32| {
@@ -681,6 +821,24 @@ fn apply_negative_update(
         *current_y = new_y;
         return Ok(());
     }
+    let n_components = current.len();
+    if n_components <= STAGED_COMPONENTS {
+        let mut staged = [0.0_f32; STAGED_COMPONENTS];
+        let staged = &mut staged[..n_components];
+        let mut finite = true;
+        for ((&current_value, &other_value), new_current) in
+            current.iter().zip(other.iter()).zip(staged.iter_mut())
+        {
+            *new_current = updated_coordinate(current_value, other_value);
+            finite &= new_current.is_finite();
+        }
+        if !finite {
+            return Err(first_non_finite_current(staged));
+        }
+        current.copy_from_slice(staged);
+        return Ok(());
+    }
+
     for (component, (&current_value, &other_value)) in current.iter().zip(other.iter()).enumerate()
     {
         let new_current = updated_coordinate(current_value, other_value);
@@ -698,6 +856,47 @@ fn apply_negative_update(
     }
 
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn first_non_finite_current(staged: &[f32]) -> LayoutError {
+    let (component, &value) = staged
+        .iter()
+        .enumerate()
+        .find(|(_, value)| !value.is_finite())
+        .expect("a staged coordinate was reported as non-finite");
+    LayoutError::NonFiniteUpdate {
+        endpoint: "current",
+        component,
+        value,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn negative_arithmetic_error(
+    distance_power_b: f64,
+    objective_denominator: f64,
+    distance_denominator: f64,
+    numerator: f64,
+    gradient_scale: f64,
+) -> LayoutError {
+    let (quantity, value) = if !distance_power_b.is_finite() {
+        ("distance power", distance_power_b)
+    } else if !objective_denominator.is_finite() || objective_denominator <= 0.0 {
+        ("objective denominator", objective_denominator)
+    } else if !distance_denominator.is_finite() || distance_denominator <= 0.0 {
+        ("negative-example denominator", distance_denominator)
+    } else if !numerator.is_finite() {
+        ("negative-example numerator", numerator)
+    } else {
+        ("negative-example gradient scale", gradient_scale)
+    };
+    LayoutError::NonFiniteArithmetic {
+        quantity,
+        value: value as f32,
+    }
 }
 
 /// Apply one symmetric attractive update to two rows in a row-major matrix.
@@ -749,6 +948,35 @@ pub(crate) fn attractive_update_with_distance(
     let (a, b, learning_rate) = (a.into(), b.into(), learning_rate.into());
     validate_parameters(a, b, learning_rate)?;
 
+    attractive_update_rows_prevalidated(
+        embedding,
+        n_components,
+        head_row,
+        tail_row,
+        a,
+        b,
+        learning_rate,
+        distance_reduction,
+        density_scale,
+    )
+}
+
+/// [`attractive_update_with_distance`] for a caller that has already
+/// validated `n_components` and the layout parameters, such as an optimizer
+/// that checks them once before its epoch loop.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn attractive_update_rows_prevalidated(
+    embedding: &mut [f32],
+    n_components: usize,
+    head_row: usize,
+    tail_row: usize,
+    a: f64,
+    b: f64,
+    learning_rate: f64,
+    distance_reduction: DistanceReduction,
+    density_scale: impl FnOnce(f64, f64) -> Result<Option<f64>, LayoutError>,
+) -> Result<(), LayoutError> {
     let n_rows = embedding.len() / n_components;
     if head_row >= n_rows {
         return Err(LayoutError::InvalidRow {
@@ -782,7 +1010,9 @@ pub(crate) fn attractive_update_with_distance(
         let head = &mut after_head[..n_components];
         (head, tail)
     };
-    attractive_update_pair_with_distance(
+    // Both endpoints have n_components > 0 values, so the pair shape and the
+    // parameters need no second check.
+    attractive_pair_kernel(
         head,
         tail,
         a,
@@ -791,6 +1021,133 @@ pub(crate) fn attractive_update_with_distance(
         distance_reduction,
         density_scale,
     )
+}
+
+/// Whether the optimizer may call the FMA builds of the layout kernels.
+///
+/// The kernels use `f32::mul_add` to reproduce the reference's fused
+/// distance accumulation. Without the `fma` target feature that compiles to a
+/// call to the C runtime's `fmaf`; the FMA builds use the instruction. Both
+/// round once, so the results are bit-identical.
+pub(crate) fn fma_kernels_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// [`attractive_update_rows_prevalidated`], using the FMA build when `fma`
+/// is true. `fma` must come from [`fma_kernels_available`].
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn attractive_update_rows_dispatch(
+    fma: bool,
+    embedding: &mut [f32],
+    n_components: usize,
+    head_row: usize,
+    tail_row: usize,
+    a: f64,
+    b: f64,
+    learning_rate: f64,
+    distance_reduction: DistanceReduction,
+    density_scale: impl FnOnce(f64, f64) -> Result<Option<f64>, LayoutError>,
+) -> Result<(), LayoutError> {
+    #[cfg(target_arch = "x86_64")]
+    if fma {
+        // SAFETY: `fma` reports that the CPU supports AVX and FMA.
+        return unsafe {
+            attractive_update_rows_fma(
+                embedding,
+                n_components,
+                head_row,
+                tail_row,
+                a,
+                b,
+                learning_rate,
+                distance_reduction,
+                density_scale,
+            )
+        };
+    }
+    let _ = fma;
+    attractive_update_rows_prevalidated(
+        embedding,
+        n_components,
+        head_row,
+        tail_row,
+        a,
+        b,
+        learning_rate,
+        distance_reduction,
+        density_scale,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+#[allow(clippy::too_many_arguments)]
+fn attractive_update_rows_fma(
+    embedding: &mut [f32],
+    n_components: usize,
+    head_row: usize,
+    tail_row: usize,
+    a: f64,
+    b: f64,
+    learning_rate: f64,
+    distance_reduction: DistanceReduction,
+    density_scale: impl FnOnce(f64, f64) -> Result<Option<f64>, LayoutError>,
+) -> Result<(), LayoutError> {
+    attractive_update_rows_prevalidated(
+        embedding,
+        n_components,
+        head_row,
+        tail_row,
+        a,
+        b,
+        learning_rate,
+        distance_reduction,
+        density_scale,
+    )
+}
+
+/// [`negative_update_fixed_tail`], using the FMA build when `fma` is true.
+/// `fma` must come from [`fma_kernels_available`].
+#[inline(always)]
+pub(crate) fn negative_update_fixed_tail_dispatch(
+    fma: bool,
+    current: &mut [f32],
+    other: &[f32],
+    a: f64,
+    b: f64,
+    repulsion_strength: f64,
+    learning_rate: f64,
+) -> Result<(), LayoutError> {
+    #[cfg(target_arch = "x86_64")]
+    if fma {
+        // SAFETY: `fma` reports that the CPU supports AVX and FMA.
+        return unsafe {
+            negative_update_fixed_tail_fma(current, other, a, b, repulsion_strength, learning_rate)
+        };
+    }
+    let _ = fma;
+    negative_update_fixed_tail(current, other, a, b, repulsion_strength, learning_rate)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+fn negative_update_fixed_tail_fma(
+    current: &mut [f32],
+    other: &[f32],
+    a: f64,
+    b: f64,
+    repulsion_strength: f64,
+    learning_rate: f64,
+) -> Result<(), LayoutError> {
+    negative_update_fixed_tail(current, other, a, b, repulsion_strength, learning_rate)
 }
 
 /// Apply one ascending CSR sweep of symmetric attractive updates.
@@ -1210,6 +1567,71 @@ mod tests {
             }
         ));
         assert_eq!(current, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn staged_and_wide_updates_write_nothing_after_a_non_finite_result() {
+        // Only the last component moves, by enough to overflow f32. Widths 3
+        // and 64 use the staged path; 65 validates in a first pass.
+        for n_components in [3, 64, 65] {
+            let mut head = vec![0.0_f32; n_components];
+            let mut tail = vec![0.0_f32; n_components];
+            tail[n_components - 1] = 1.0;
+            let original = (head.clone(), tail.clone());
+            let error = attractive_update_pair(&mut head, &mut tail, 1.0, 1.0, 1.0e40).unwrap_err();
+            assert!(matches!(
+                error,
+                LayoutError::NonFiniteUpdate { endpoint: "head", component, .. }
+                    if component == n_components - 1
+            ));
+            assert_eq!((head, tail), original);
+
+            let mut current = vec![0.0_f32; n_components];
+            let mut other = vec![0.0_f32; n_components];
+            other[n_components - 1] = 0.0001;
+            let error =
+                negative_example_update(&mut current, &other, 1.0, 1.0, 1.0, 1.0e40).unwrap_err();
+            assert!(matches!(
+                error,
+                LayoutError::NonFiniteUpdate { endpoint: "current", component, .. }
+                    if component == n_components - 1
+            ));
+            assert!(current.iter().all(|&value| value == 0.0));
+        }
+    }
+
+    #[test]
+    fn fma_kernels_match_the_portable_build() {
+        if !super::fma_kernels_available() {
+            return;
+        }
+        // 37 components use a 32-wide block, a 4-wide block and a scalar tail.
+        let n_components = 37;
+        let initial: Vec<f32> = (0..2 * n_components)
+            .map(|i| ((i * 7919 % 101) as f32 - 50.0) / 13.0)
+            .collect();
+        let mut portable = initial.clone();
+        let mut fused = initial;
+        for (fma, embedding) in [(false, &mut portable), (true, &mut fused)] {
+            super::attractive_update_rows_dispatch(
+                fma,
+                embedding,
+                n_components,
+                0,
+                1,
+                1.577,
+                0.895,
+                1.0,
+                DistanceReduction::SeededCompatibility,
+                |_, _| Ok(None),
+            )
+            .unwrap();
+            let (head, tail) = embedding.split_at_mut(n_components);
+            super::negative_update_fixed_tail_dispatch(fma, head, tail, 1.577, 0.895, 1.0, 1.0)
+                .unwrap();
+        }
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&portable), bits(&fused));
     }
 
     #[test]

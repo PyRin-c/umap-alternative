@@ -94,7 +94,8 @@ def test_spectral_fit_matches_public_graph_embedding_and_rng(case, method, monke
     else:
         assert len(caught) == 1 and caught[0].category is FutureWarning
         assert "compatibility_layout was not set" in str(caught[0].message)
-        assert model.init == "spectral"
+        # umap-learn 0.6 defaults to "auto", which is spectral with the compatibility layout.
+        assert model.init == "auto"
         assert model.n_epochs is None
         assert model.compatibility_layout is None
 

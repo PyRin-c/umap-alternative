@@ -1,0 +1,43 @@
+[package]
+name = "rinnd-core"
+description = "High-performance NN-Descent algorithm for approximate k-nearest neighbor search"
+# Based on crates/rinnd-core from the rinnd 0.4.4 PyPI source distribution.
+# Dependencies are pinned to rinnd 0.4.4's Cargo.lock.
+version = "0.1.0"
+edition = "2021"
+authors = ["Leland McInnes <leland.mcinnes@gmail.com>"]
+license = "BSD-2-Clause"
+repository = "https://github.com/lmcinnes/rinnd"
+rust-version = "1.89"
+publish = false
+
+[features]
+default = ["std", "rayon", "batched-euclidean", "batched-angular", "compact-candidates", "batched-leaves", "candidate-membership", "candidate-workspace", "active-candidates", "hybrid-forest", "tiled-leaves", "generation-prefetch"]
+std = []
+rayon = ["dep:rayon"]
+batched-euclidean = []
+batched-angular = []
+compact-candidates = []
+candidate-membership = []
+blocked-candidates = []
+hybrid-forest = []
+candidate-workspace = []
+active-candidates = []
+batched-leaves = []
+tiled-leaves = []
+generation-prefetch = []
+packed-updates = []
+
+[dependencies]
+rayon = { version = "=1.10.0", optional = true }
+rayon-core = "=1.12.1"
+num-traits = "=0.2.19"
+ordered-float = "=4.6.0"
+rand = "=0.8.5"
+rand_core = "=0.6.4"
+rand_xoshiro = "=0.6.0"
+bytemuck = { version = "=1.24.0", features = ["derive"] }
+
+[lints.rust]
+unexpected_cfgs = "allow"
+unused = { level = "allow", priority = -1 }

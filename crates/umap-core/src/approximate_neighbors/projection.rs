@@ -1,5 +1,6 @@
 use std::num::NonZeroUsize;
 
+use super::ReferenceMulAdd;
 use super::{ApproximateSearchError, DenseRows, reduce_4_lanes, reduce_32_lanes};
 use crate::neighbors::DistanceMetric;
 
@@ -71,13 +72,13 @@ fn collect_training_leaves(
     } else {
         let normal: Vec<_> = left.iter().zip(right).map(|(a, b)| a - b).collect();
         let offset = accumulate_projection(data.n_features, 0.0, |i, accumulator| {
-            normal[i].mul_add(-(left[i] + right[i]) * 0.5, accumulator)
+            normal[i].ref_mul_add(-(left[i] + right[i]) * 0.5, accumulator)
         });
         (normal, offset)
     };
     let boundary = partition_rows(&mut rows, |row| {
         let point = data.row(row);
-        let margin = projected_dot(&normal, point, offset);
+        let margin = fused_dot(&normal, point, offset);
         if !margin.is_finite() {
             let metric = if angular {
                 DistanceMetric::Cosine
@@ -124,17 +125,28 @@ fn angular_normal<'a>(left: &'a [f32], right: &'a [f32]) -> impl Iterator<Item =
         .map(move |(&a, &b)| a / left_norm - b / right_norm)
 }
 
-pub(super) fn angular_margin(left: &[f32], right: &[f32], query: &[f32]) -> f32 {
-    let left_norm = projection_norm(left);
-    let right_norm = projection_norm(right);
-    accumulate_projection(query.len(), 0.0, |i, sum| {
-        (left[i] / left_norm - right[i] / right_norm).mul_add(query[i], sum)
-    })
+super::fused_kernel! {
+    pub(super) fn angular_margin(left: &[f32], right: &[f32], query: &[f32]) -> f32 {
+        let norm = |point: &[f32]| {
+            let norm = accumulate_projection(point.len(), 0.0, |i, sum| {
+                point[i].ref_mul_add(point[i], sum)
+            })
+            .sqrt();
+            if norm == 0.0 { 1.0 } else { norm }
+        };
+        let (left_norm, right_norm) = (norm(left), norm(right));
+        accumulate_projection(query.len(), 0.0, |i, sum| {
+            (left[i] / left_norm - right[i] / right_norm).ref_mul_add(query[i], sum)
+        })
+    }
 }
 
+#[inline(always)]
 fn projection_norm(point: &[f32]) -> f32 {
-    let norm =
-        accumulate_projection(point.len(), 0.0, |i, sum| point[i].mul_add(point[i], sum)).sqrt();
+    let norm = accumulate_projection(point.len(), 0.0, |i, sum| {
+        point[i].ref_mul_add(point[i], sum)
+    })
+    .sqrt();
     if norm == 0.0 { 1.0 } else { norm }
 }
 
@@ -182,87 +194,103 @@ pub(super) fn prepared_margin(left: &[f32], right: &[f32], query: &[f32]) -> f32
     let offset = left.iter().zip(right).fold(0.0_f64, |offset, (&a, &b)| {
         offset - f64::from((a - b) * ((a + b) * 0.5))
     });
-    accumulate_projection(query.len(), offset as f32, |i, accumulator| {
-        (left[i] - right[i]).mul_add(query[i], accumulator)
-    })
+    difference_dot(left, right, query, offset as f32)
 }
 
-/// Coefficients shared by the rows evaluated against one pair of build pivots.
-pub(super) struct PreparedProjection<'a> {
-    left: &'a [f32],
-    right: &'a [f32],
-    normal: Vec<f32>,
-    offset: f32,
-    angular: bool,
-}
-
-impl<'a> PreparedProjection<'a> {
-    pub(super) fn new(left: &'a [f32], right: &'a [f32], angular: bool) -> Self {
-        let (normal, offset) = if angular {
-            (angular_normal(left, right).collect(), 0.0)
-        } else {
-            let normal: Vec<_> = left.iter().zip(right).map(|(&a, &b)| a - b).collect();
-            let offset = left
-                .iter()
-                .zip(right)
-                .zip(&normal)
-                .fold(0.0_f64, |sum, ((&a, &b), &axis)| {
-                    sum - f64::from(axis * ((a + b) * 0.5))
-                });
-            (normal, offset as f32)
-        };
-        Self {
-            left,
-            right,
-            normal,
-            offset,
-            angular,
-        }
-    }
-
-    pub(super) fn margin(&self, point: &[f32]) -> f32 {
-        let margin = projected_dot(&self.normal, point, self.offset);
-        if margin.is_finite() {
-            margin
-        } else if self.angular {
-            angular_margin(self.left, self.right, point)
-        } else {
-            // Imbalanced tree splits sort margins with total_cmp. Keep the
-            // original arithmetic path for non-finite values in that order.
-            prepared_margin(self.left, self.right, point)
-        }
+super::fused_kernel! {
+    /// `offset + sum((left[i] - right[i]) * query[i])`, fused, in the 32-lane order.
+    fn difference_dot(left: &[f32], right: &[f32], query: &[f32], offset: f32) -> f32 {
+        accumulate_projection(query.len(), offset, |i, accumulator| {
+            (left[i] - right[i]).ref_mul_add(query[i], accumulator)
+        })
     }
 }
 
-#[inline]
-fn projected_dot(normal: &[f32], point: &[f32], offset: f32) -> f32 {
+/// `offset + sum(a[i] * b[i])`, fused, in the 32-lane order of
+/// [`accumulate_projection`].
+pub(super) fn fused_dot(a: &[f32], b: &[f32], offset: f32) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    if super::narrow_kernels() {
+        return super::narrow_reduction(a.len(), offset, |i, sum| a[i] * b[i] + sum);
+    }
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("fma") {
-        // SAFETY: the runtime checks cover both enabled target features.
-        return unsafe { projected_dot_fma(normal, point, offset) };
+    if super::wide_fused_kernels() {
+        // SAFETY: the runtime check covers both enabled target features.
+        return unsafe { fused_dot_avx(a, b, offset) };
     }
-    projected_dot_portable(normal, point, offset)
+    let (a_wide, a_rest) = a.as_chunks::<32>();
+    let (b_wide, b_rest) = b.as_chunks::<32>();
+    let mut sum = offset;
+    if !a_wide.is_empty() {
+        let mut wide = [0.0_f32; 32];
+        wide[0] = sum;
+        for (x, y) in a_wide.iter().zip(b_wide) {
+            for lane in 0..32 {
+                wide[lane] = x[lane].ref_mul_add(y[lane], wide[lane]);
+            }
+        }
+        sum = reduce_32_lanes(&wide);
+    }
+    fused_dot_tail(a_rest, b_rest, sum)
 }
 
+/// [`fused_dot`] with the 32 lanes in four AVX registers (lane 0 starts at
+/// `offset`); each lane is the same chain of single-rounding products.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma")]
-fn projected_dot_fma(normal: &[f32], point: &[f32], offset: f32) -> f32 {
-    if let (Ok(normal), Ok(point)) = (
-        <&[f32; 32]>::try_from(normal),
-        <&[f32; 32]>::try_from(point),
-    ) {
-        let lanes =
-            std::array::from_fn(|i| normal[i].mul_add(point[i], if i == 0 { offset } else { 0.0 }));
-        return reduce_32_lanes(&lanes);
+fn fused_dot_avx(a: &[f32], b: &[f32], offset: f32) -> f32 {
+    use std::arch::x86_64::{
+        _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_set_ps, _mm256_setzero_ps, _mm256_storeu_ps,
+    };
+    let (a_wide, a_rest) = a.as_chunks::<32>();
+    let (b_wide, b_rest) = b.as_chunks::<32>();
+    let mut sum = offset;
+    if !a_wide.is_empty() {
+        let zero = _mm256_setzero_ps();
+        let mut acc = [
+            _mm256_set_ps(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, sum),
+            zero,
+            zero,
+            zero,
+        ];
+        for (x, y) in a_wide.iter().zip(b_wide) {
+            for (c, lane) in acc.iter_mut().enumerate() {
+                // SAFETY: each 32-float chunk holds the eight floats at 8c..8c+8.
+                *lane = unsafe {
+                    _mm256_fmadd_ps(
+                        _mm256_loadu_ps(x.as_ptr().add(8 * c)),
+                        _mm256_loadu_ps(y.as_ptr().add(8 * c)),
+                        *lane,
+                    )
+                };
+            }
+        }
+        let mut wide = [0.0_f32; 32];
+        for (c, lane) in acc.iter().enumerate() {
+            // SAFETY: `wide` has room for the eight floats at 8c..8c+8.
+            unsafe { _mm256_storeu_ps(wide.as_mut_ptr().add(8 * c), *lane) };
+        }
+        sum = reduce_32_lanes(&wide);
     }
-    projected_dot_portable(normal, point, offset)
+    fused_dot_tail(a_rest, b_rest, sum)
 }
 
+/// The 4-lane blocks and scalar remainder of [`accumulate_projection`].
 #[inline(always)]
-fn projected_dot_portable(normal: &[f32], point: &[f32], offset: f32) -> f32 {
-    accumulate_projection(point.len(), offset, |i, sum| {
-        normal[i].mul_add(point[i], sum)
-    })
+fn fused_dot_tail(a: &[f32], b: &[f32], sum: f32) -> f32 {
+    let (a_blocks, a_tail) = a.as_chunks::<4>();
+    let (b_blocks, b_tail) = b.as_chunks::<4>();
+    let mut lanes = [sum, 0.0, 0.0, 0.0];
+    for (x, y) in a_blocks.iter().zip(b_blocks) {
+        for lane in 0..4 {
+            lanes[lane] = x[lane].ref_mul_add(y[lane], lanes[lane]);
+        }
+    }
+    let mut sum = reduce_4_lanes(&lanes);
+    for (x, y) in a_tail.iter().zip(b_tail) {
+        sum = x.ref_mul_add(*y, sum);
+    }
+    sum
 }
 
 #[inline(always)]
@@ -271,6 +299,9 @@ pub(super) fn accumulate_projection(
     mut sum: f32,
     add: impl Fn(usize, f32) -> f32,
 ) -> f32 {
+    if super::narrow_kernels() {
+        return super::narrow_reduction(width, sum, add);
+    }
     let wide_end = width / 32 * 32;
     if wide_end != 0 {
         let mut wide = [0.0; 32];

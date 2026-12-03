@@ -58,9 +58,10 @@ def hash_assets(directory, version):
         for name in sources
     }
     dist_info = f"umap_alternative-{version}.dist-info"
-    wheel_members = sources | {
-        f"{dist_info}/{path}" for path in ("METADATA", "WHEEL", "RECORD", "licenses/LICENSE")
-    }
+    with (ROOT / "pyproject.toml").open("rb") as manifest:
+        license_files = tomllib.load(manifest)["project"]["license-files"]
+    wheel_members = sources | {f"{dist_info}/{path}" for path in ("METADATA", "WHEEL", "RECORD")}
+    wheel_members.update(f"{dist_info}/licenses/{path}" for path in license_files)
     checksums = []
     for name in sorted(expected):
         path = directory / name

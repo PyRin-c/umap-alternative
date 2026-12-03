@@ -64,6 +64,21 @@ jobs:
           path: target/cabi-release/*.zip
           if-no-files-found: error
 
+  address-sanitizer:
+    runs-on: ubuntu-24.04
+    env:
+      RAYON_NUM_THREADS: '4'
+      RUSTFLAGS: '-Zsanitizer=address'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+      - run: rustup toolchain install nightly-2026-03-03 --profile minimal --component rust-src
+      - name: Test SIMD kernels and parallel neighbor construction
+        run: |
+          cargo +nightly-2026-03-03 test --locked -Zbuild-std --target x86_64-unknown-linux-gnu -p umap-core --lib --tests
+          cargo +nightly-2026-03-03 test --locked -Zbuild-std --target x86_64-unknown-linux-gnu -p rinnd-core --lib
+
   python-wheel:
     strategy:
       fail-fast: false
@@ -100,13 +115,15 @@ jobs:
 
           package = distribution("umap-alternative")
           assert __version__ == package.version
-          assert package.metadata["License-Expression"] == "MIT"
-          assert "LICENSE" in package.metadata.get_all("License-File", [])
-          assert any(
-              entry.as_posix().endswith(".dist-info/licenses/LICENSE")
-              and entry.locate().is_file()
-              for entry in package.files
-          )
+          assert package.metadata["License-Expression"] == "MIT AND BSD-2-Clause"
+          license_files = {"LICENSE", "vendor/rinnd-core/LICENSE"}
+          assert set(package.metadata.get_all("License-File", [])) == license_files
+          for license_file in license_files:
+              assert any(
+                  entry.as_posix().endswith(f".dist-info/licenses/{license_file}")
+                  and entry.locate().is_file()
+                  for entry in package.files
+              )
           '@
           $wheels = @(Get-ChildItem -Path target/wheel-verification -Filter *.whl -File)
           if ($wheels.Count -ne 1) {

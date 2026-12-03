@@ -710,6 +710,12 @@ pub(crate) fn batch_scale_floor(distances: &[f32]) -> f32 {
 }
 
 fn mean_distance(distances: &[f32]) -> f64 {
+    if crate::cpu_profile::cpu_profile() == crate::cpu_profile::CpuProfile::Generic {
+        // Baseline x86-64 vectorizes the f32 sum in two 4-lane accumulators.
+        let sum =
+            crate::cpu_profile::narrow_reduction(distances.len(), 0.0, |i, sum| sum + distances[i]);
+        return finish_mean(sum, distances);
+    }
     // The public Windows probes distinguish these two f32 reduction groupings.
     let (blocks, tail) = distances.as_chunks::<32>();
     let mut lanes = [0.0; 32];
@@ -731,6 +737,10 @@ fn mean_distance(distances: &[f32]) -> f64 {
     let sum = tail
         .iter()
         .fold((a + c) + (b + d), |sum, value| sum + value);
+    finish_mean(sum, distances)
+}
+
+fn finish_mean(sum: f32, distances: &[f32]) -> f64 {
     let sum = if sum.is_finite() {
         f64::from(sum)
     } else {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numbers
+import os
 import sys
 import warnings
 from functools import partial
@@ -19,7 +20,8 @@ from sklearn.utils.validation import check_array, check_is_fitted
 from . import _native
 from ._curve import _finite_float, _resolve_curve_params
 from ._feature_search import (
-    ApproximateFeatureIndex, ExactFeatureIndex, FeatureSearch,
+    ApproximateFeatureIndex, ExactFeatureIndex, FeatureSearch, RinndFeatureIndex,
+    SparseApproximateFeatureIndex,
     rank_tied_dense_distances as _rank_tied_dense_distances,
 )
 from ._recursive import _modern_recursive_initialization, _robust_spans, _validate_recursive_initialization
@@ -54,6 +56,57 @@ _SPARSE_BOOLEAN_METRICS = (
 )
 _BOOLEAN_METRICS = _SPARSE_BOOLEAN_METRICS + ("yule",)
 _PACKED_METRICS = ("bit_hamming", "bit_jaccard")
+# umap-learn 0.6 searches these with RINND (when installed) for compatibility_layout=False.
+_RINND_METRICS = frozenset((
+    "euclidean", "l2", "sqeuclidean", "manhattan", "taxicab", "l1", "chebyshev", "linfinity",
+    "linfty", "linf", "canberra", "braycurtis", "cosine", "correlation", "hamming", "jaccard",
+    "dice", "matching", "kulsinski", "rogerstanimoto", "sokalsneath", "sokalmichener", "yule",
+    "hellinger", "jensen_shannon", "symmetric_kl",
+))
+_RINND_MIN_SAMPLES = 4096
+
+
+def _rinnd_eligibility(X, n_neighbors, metric, metric_kwds, compatibility_layout):
+    """umap-learn's ``_rinnd_eligibility`` for the installed ``rinnd`` package."""
+    try:
+        import inspect
+
+        from rinnd import RINND, named_distances
+    except ImportError:
+        return False, "RINND >= 0.3.1 is not installed"
+    if "n_jobs" not in inspect.signature(RINND).parameters:
+        return False, "RINND >= 0.3.1 is not installed"
+    if compatibility_layout:
+        return (
+            False,
+            "compatibility_layout=True always uses PyNNDescent; set "
+            "compatibility_layout=False to use RINND",
+        )
+    if issparse(X):
+        return False, "RINND does not support sparse input"
+    if not isinstance(X, np.ndarray) or X.ndim != 2:
+        return False, "RINND requires a two-dimensional NumPy array"
+    if X.dtype != np.float32:
+        return False, "RINND requires float32 input"
+    if not isinstance(metric, str) or metric not in _RINND_METRICS:
+        return False, "metric is not enabled for the RINND backend"
+    if metric not in named_distances:
+        return False, "metric is not supported by the installed RINND"
+    if metric_kwds:
+        return False, "RINND does not support metric_kwds"
+    if n_neighbors < 2:
+        return False, "RINND requires n_neighbors of at least 2"
+    return True, None
+
+
+# PyNNDescent's sparse NN-descent is reproduced for these metrics.
+_SPARSE_APPROXIMATE_METRICS = (
+    "euclidean", "cosine", "manhattan", "chebyshev", "canberra", "braycurtis", "hamming",
+    "jaccard", "dice", "matching", "kulsinski", "rogerstanimoto", "russellrao", "sokalmichener",
+    "sokalsneath",
+)
+# PyNNDescent searches these through its generic (unbatched) path.
+_PYNND_GENERIC_METRICS = ("manhattan", "chebyshev", "correlation") + _RATIO_METRICS + _BOOLEAN_METRICS
 _TIE_RANKED_METRICS = _ANGULAR_METRICS + _RATIO_METRICS + _BOOLEAN_METRICS
 _SPARSE_LAYOUT_METRICS = (
     ("euclidean", "manhattan", "chebyshev", "cosine") + _RATIO_METRICS + _SPARSE_BOOLEAN_METRICS
@@ -145,6 +198,19 @@ def _csr_graph(components):
     )
 
 
+def _listed_components(components):
+    """CSR components as lists. The approximate search returns them as native-endian bytes."""
+    shape, indptr, indices, data = components
+    if not isinstance(data, bytes):
+        return components
+    return (
+        tuple(shape),
+        np.frombuffer(indptr, dtype=np.uintp).tolist(),
+        np.frombuffer(indices, dtype=np.uintp).tolist(),
+        np.frombuffer(data, dtype=np.float32).tolist(),
+    )
+
+
 def _warn_disconnected(count, n_rows, cutoff, removed):
     if count:
         warning = _DISCONNECTION_WARNING if count * 10 > n_rows else _FEW_DISCONNECTIONS_WARNING
@@ -175,22 +241,29 @@ def _validate_epochs(n_epochs):
     return int(n_epochs)
 
 
+def _zero_unsampled(graph, n_epochs, densmap):
+    """Zero, in place, the memberships the epoch schedule never samples.
+
+    Public graph_ retains the CSR entries whose memberships were zeroed, so
+    this returns a copy without them when any were. Fits of at most ten epochs
+    use the default budget for this cutoff.
+    """
+    sampling_epochs = n_epochs if n_epochs > 10 else _default_epochs(graph.shape[0], densmap)
+    unsampled = graph.data < np.float32(graph.data.max() / sampling_epochs)
+    if not np.any(unsampled):
+        return graph
+    graph.data[unsampled] = 0
+    # SciPy's connectivity check treats stored zeros as edges.
+    sampling_graph = graph.copy()
+    sampling_graph.eliminate_zeros()
+    return sampling_graph
+
+
 def _fit_graph_embedding(
     graph, features, metric, rng, initial, *, spectral, n_epochs, n_components,
     checkpoint_epochs=None, densmap=None, mask_isolated=True, **layout_options
 ):
-    # Public graph_ retains the CSR entries whose memberships were zeroed.
-    # Fits of at most ten epochs use the default budget for this cutoff.
-    sampling_epochs = n_epochs if n_epochs > 10 else _default_epochs(
-        graph.shape[0], densmap is not None
-    )
-    unsampled = graph.data < np.float32(graph.data.max() / sampling_epochs)
-    sampling_graph = graph
-    if np.any(unsampled):
-        graph.data[unsampled] = 0
-        # SciPy's connectivity check treats stored zeros as edges.
-        sampling_graph = graph.copy()
-        sampling_graph.eliminate_zeros()
+    sampling_graph = _zero_unsampled(graph, n_epochs, densmap is not None)
 
     if spectral:
         count, labels = connected_components(sampling_graph, directed=False)
@@ -349,6 +422,225 @@ def _sparse_tie_ranker(metric):
     return _rank_tied_float64_distances if metric == "manhattan" else _rank_tied_dense_distances
 
 
+_REGULAR_LAYOUT_ROWS = 1024
+
+
+def _pynndescent_metric(metric):
+    """The metric name and Minkowski exponent of PyNNDescent's generic path, or None."""
+    if isinstance(metric, FeatureSearch):
+        if metric.metric == "hellinger" and not metric.kwds:
+            return "hellinger", None
+        if metric.metric == "minkowski" and set(metric.kwds) <= {"p"}:
+            p = metric.kwds.get("p", 2)
+            if isinstance(p, (bool, np.bool_)) or not isinstance(p, numbers.Real):
+                return None
+            return "minkowski", (float(p), isinstance(p, numbers.Integral))
+        return None
+    if isinstance(metric, str) and metric in _PYNND_GENERIC_METRICS:
+        return metric, None
+    return None
+
+
+def _numba_thread_limit():
+    """Numba's thread pool size: NUMBA_NUM_THREADS, else the usable CPUs."""
+    numba = sys.modules.get("numba")
+    if numba is not None:
+        return numba.config.NUMBA_NUM_THREADS
+    value = os.environ.get("NUMBA_NUM_THREADS")
+    if value:
+        return int(value)
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except AttributeError:
+        return max(1, os.cpu_count() or 1)
+
+
+def _search_threads(n_jobs):
+    """The Numba thread count umap-learn 0.6 searches with for ``n_jobs``.
+
+    A positive ``n_jobs`` sets the count; -1 keeps Numba's current one.
+    """
+    limit = _numba_thread_limit()
+    if n_jobs > 0:
+        if n_jobs > limit:
+            raise ValueError(f"The number of threads must be between 1 and {limit}")
+        return int(n_jobs)
+    numba = sys.modules.get("numba")
+    return numba.get_num_threads() if numba is not None else limit
+
+
+def _negative_force_ratio(embedding, order, neighbors, selection_range, a, b, gamma, rng, n_sources, per_source):
+    """Clipped mean log ratio of global to local unscaled repulsive resultants."""
+    n_rows = embedding.shape[0]
+    n_sources = min(n_sources, n_rows)
+    source_ranks = rng.randint(0, n_rows, size=n_sources)
+    sources = order[source_ranks]
+    starts = np.clip(source_ranks - selection_range // 2, 0, n_rows - selection_range)
+    local_ranks = starts[:, None] + rng.randint(0, selection_range, size=(n_sources, per_source))
+    global_ranks = rng.randint(0, n_rows, size=(n_sources, per_source))
+
+    def resultants(ranks):
+        candidates = order[ranks]
+        delta = embedding[sources, None, :] - embedding[candidates]
+        distance_squared = np.sum(delta * delta, axis=2)
+        coefficient = 2.0 * gamma * b
+        coefficient /= (0.001 + distance_squared) * (a * np.power(distance_squared, b) + 1.0)
+        gradient_norm = coefficient * np.sqrt(distance_squared)
+        clipping = np.ones_like(gradient_norm)
+        nonzero = gradient_norm > 0.0
+        clipping[nonzero] = gamma * np.tanh(gradient_norm[nonzero] / gamma) / gradient_norm[nonzero]
+        vectors = coefficient[:, :, None] * delta * clipping[:, :, None]
+        if neighbors is not None:
+            indptr, indices = neighbors
+            for row, source in enumerate(sources):
+                invalid = np.isin(candidates[row], indices[indptr[source]:indptr[source + 1]])
+                invalid |= candidates[row] == source
+                vectors[row, invalid] = 0.0
+        return np.linalg.norm(np.sum(vectors, axis=1), axis=1)
+
+    global_resultants = resultants(global_ranks)
+    local_resultants = resultants(local_ranks)
+    valid = (global_resultants > 0.0) & (local_resultants > 0.0)
+    if not np.any(valid):
+        return 1.0
+    log_ratios = np.log(global_resultants[valid]) - np.log(local_resultants[valid])
+    lower, upper = np.quantile(log_ratios, [0.1, 0.9])
+    return float(np.exp(np.mean(np.clip(log_ratios, lower, upper))))
+
+
+def _layout_neighbors(components, n_epochs):
+    """Sorted CSR rows of the layout graph after the schedule's weak-edge cut."""
+    shape, indptr, indices, data = components
+    graph = csr_matrix(
+        (np.asarray(data, dtype=np.float32), np.asarray(indices, dtype=np.int64), np.asarray(indptr, dtype=np.int64)),
+        shape=tuple(shape),
+    )
+    epochs = n_epochs if n_epochs > 10 else (500 if shape[0] <= 10_000 else 200)
+    graph.data[graph.data < (graph.data.max() / float(epochs))] = 0.0
+    graph.eliminate_zeros()
+    graph.sort_indices()
+    return graph.indptr, graph.indices
+
+
+def _regular_window_projector(
+    rng, shape, selection_range, *, optimizer, n_epochs, a, b, gamma, neighbors, draw_seed=True,
+):
+    """Candidate windows of umap-learn 0.6's regular layout above its selection range.
+
+    Called with epoch -1 before the first epoch and after every epoch, it
+    returns the projection order, the visiting order and the repulsive scale.
+    Adam adapts the scale every ten epochs through the first half.
+    """
+    n_rows, width = shape
+    node_order = np.arange(n_rows, dtype=np.int32)
+    prior = pow(min(selection_range, n_rows) / n_rows, 0.75)
+    state = {"scale": prior, "anchor": -1.0}
+    adaptation_rng = np.random.RandomState(42)
+    selection = np.int32(selection_range)
+    gamma = np.float32(gamma)
+    b = np.float64(b)
+
+    def projection(coordinates):
+        direction = rng.randn(width)
+        direction /= np.linalg.norm(direction)
+        return np.argsort(np.dot(coordinates, direction)).astype(np.int32)
+
+    def project(epoch, values):
+        coordinates = np.asarray(values, dtype=np.float32).reshape(shape)
+        if epoch < 0:
+            if draw_seed:
+                rng.randint(-2**31 + 1, 2**31 - 2, 3)
+            return projection(coordinates).tolist(), node_order.tolist(), state["scale"]
+        rng.shuffle(node_order)
+        order = projection(coordinates)
+        following = epoch + 1
+        if optimizer == "adam" and 10 <= following <= n_epochs // 2 and following % 10 == 0:
+            ratio = _negative_force_ratio(
+                coordinates, order, neighbors, selection, a, b, gamma, adaptation_rng, 128, 5,
+            )
+            if state["anchor"] < 0.0:
+                state["anchor"] = state["scale"] / ratio
+            else:
+                raw = np.clip(state["anchor"] * ratio, 0.5 * prior, 2.0 * prior)
+                change = np.clip(np.log(raw / state["scale"]), np.log(0.9), np.log(1.1))
+                state["scale"] *= np.exp(0.1 * change)
+        return order.tolist(), node_order.tolist(), float(state["scale"])
+
+    return project
+
+
+def _transform_projector(
+    rng, shape, reference, selection_range, *, optimizer, n_epochs, a, b, gamma, neighbors,
+):
+    """umap-learn 0.6's random orders for a modern transform.
+
+    Called with epoch -1 before the first epoch and after every epoch, it
+    returns the candidate order over the fitted rows, the visiting order of
+    the new rows, each new row's rank in the candidate order and the
+    repulsive scale. umap-learn treats as many new rows as fitted ones like
+    a fit: it visits the rows through the candidate order and, for Adam
+    above the selection range, adapts the scale every ten epochs.
+    """
+    n_rows, width = shape
+    n_fitted = reference.shape[0]
+    transform_mode = n_rows != n_fitted
+    projected = selection_range < n_fitted
+    node_order = np.arange(n_rows, dtype=np.int32)
+    # Momentum shares one array between the two orders when the counts match.
+    to_node_order = (
+        np.arange(n_fitted, dtype=np.int32) if transform_mode or optimizer == "adam" else node_order
+    )
+    state = {"order": to_node_order, "ranks": np.arange(n_rows, dtype=np.int32)}
+    prior = pow(min(selection_range, n_fitted) / n_fitted, 0.75)
+    scale = {"value": prior, "anchor": -1.0}
+    adapt = optimizer == "adam" and not transform_mode and projected
+    adaptation_rng = np.random.RandomState(42)
+    selection = np.int32(selection_range)
+    gamma = np.float32(gamma)
+    b = np.float64(b)
+
+    def projection(head):
+        direction = rng.randn(width)
+        direction /= np.linalg.norm(direction)
+        tail_projection = np.dot(reference, direction)
+        order = np.argsort(tail_projection).astype(np.int32)
+        if transform_mode:
+            ranks = np.searchsorted(tail_projection[order], np.dot(head, direction)).astype(np.int32)
+            ranks = np.minimum(ranks, n_fitted - 1)
+        else:
+            ranks = np.empty(n_rows, dtype=np.int32)
+            ranks[order] = np.arange(n_fitted, dtype=np.int32)
+        return order, ranks
+
+    def project(epoch, values):
+        head = np.asarray(values, dtype=np.float32).reshape(shape)
+        if epoch < 0:
+            if n_rows > _REGULAR_LAYOUT_ROWS and projected:
+                state["order"], state["ranks"] = projection(head)
+        else:
+            rng.shuffle(node_order)
+            if projected:
+                state["order"], state["ranks"] = projection(head)
+            elif state["order"] is not node_order:
+                rng.shuffle(state["order"])
+            following = epoch + 1
+            if adapt and 10 <= following <= n_epochs // 2 and following % 10 == 0:
+                ratio = _negative_force_ratio(
+                    head, state["order"], neighbors, selection, a, b, gamma, adaptation_rng, 128, 5,
+                )
+                if scale["anchor"] < 0.0:
+                    scale["anchor"] = scale["value"] / ratio
+                else:
+                    raw = np.clip(scale["anchor"] * ratio, 0.5 * prior, 2.0 * prior)
+                    change = np.clip(np.log(raw / scale["value"]), np.log(0.9), np.log(1.1))
+                    scale["value"] *= np.exp(0.1 * change)
+        order = state["order"]
+        visiting = node_order if transform_mode else order[node_order]
+        return order.tolist(), visiting.tolist(), state["ranks"].tolist(), float(scale["value"])
+
+    return project
+
+
 def _modern_projector(rng, shape, *, draw_seed):
     order = np.arange(shape[0], dtype=np.int32)
 
@@ -380,18 +672,33 @@ def _recursive_shuffle(rng, n_rows):
 def _refine_recursive_level(graph, coordinates, n_epochs, rng, *, a, b, options, depth, use_refinement):
     shape = coordinates.shape
     mode = options.get("recursive_negative_selection_range_mode", "scaled_coarse")
-    projected = mode == "scaled_coarse" and options.get("recursive_negative_selection_range_scale", 0.5) < 1.0
-    order = _modern_projector(rng, shape, draw_seed=False) if projected else _recursive_shuffle(rng, shape[0])
+    scale = options.get("recursive_negative_selection_range_scale", 0.5)
+    projected = mode == "scaled_coarse" and scale < 1.0
     if options.get("curve_schedule", "strong_to_one") == "strong_to_one":
         exponent = 0.25 ** depth
         a, b = a ** exponent, b ** exponent
+    repulsion = options.get("recursive_repulsion_strength", 4.0)
+    window = None
+    if projected and shape[0] > _REGULAR_LAYOUT_ROWS:
+        # Coarse layouts above the small-layout size draw from projection windows.
+        selection = int(min(max(1, int(np.round(scale * shape[0]))), shape[0]))
+        window = min(shape[0], max(200, selection))
+        order = _regular_window_projector(
+            rng, shape, selection, optimizer="adam", n_epochs=n_epochs, a=a, b=b, gamma=repulsion,
+            neighbors=None, draw_seed=False,
+        )
+    elif projected:
+        order = _modern_projector(rng, shape, draw_seed=False)
+    else:
+        order = _recursive_shuffle(rng, shape[0])
     components = graph.shape, graph.indptr.tolist(), graph.indices.tolist(), graph.data.tolist()
     values, _, _ = _native._fit_modern_layout(
         components, coordinates.ravel().tolist(), _modern_rng_state(rng),
         optimizer="adam", n_components=shape[1], n_epochs=n_epochs, a=a, b=b,
-        learning_rate=0.5, repulsion_strength=options.get("recursive_repulsion_strength", 4.0),
+        learning_rate=0.5, repulsion_strength=repulsion,
         negative_sample_rate=options.get("recursive_negative_sample_rate", 1.0),
         exclude_graph_neighbors=False, project=order, refinement_schedule=use_refinement, coarse=True,
+        window=window,
     )
     return np.asarray(values, dtype=np.float32).reshape(shape)
 
@@ -403,6 +710,7 @@ def _fit_modern_embedding(
 ):
     if not isinstance(rng, np.random.RandomState):
         rng = np.random.RandomState(rng)
+    components = _listed_components(components)
     embedding = _fit_modern_initialization(
         components, rng, initial, n_components, rescale, scale_factor, n_epochs, repulsion_strength,
         graph_initializer=graph_initializer,
@@ -412,13 +720,23 @@ def _fit_modern_embedding(
         return embedding, None if checkpoint_epochs is None else [embedding.copy()]
 
     shape = embedding.shape
-    projector = (
-        _modern_projector(rng, shape, draw_seed=True) if len(embedding) > negative_selection_range else None
-    )
+    window = None
+    if len(embedding) > max(negative_selection_range, _REGULAR_LAYOUT_ROWS):
+        selection = int(negative_selection_range)
+        window = min(len(embedding), max(200, selection))
+        projector = _regular_window_projector(
+            rng, shape, selection, optimizer=optimizer, n_epochs=n_epochs,
+            a=layout_options["a"], b=layout_options["b"], gamma=repulsion_strength,
+            neighbors=_layout_neighbors(components, n_epochs) if exclude_graph_neighbors else None,
+        )
+    elif len(embedding) > negative_selection_range:
+        projector = _modern_projector(rng, shape, draw_seed=True)
+    else:
+        projector = None
     values, state, snapshots = _native._fit_modern_layout(
         components, embedding.ravel().tolist(), _modern_rng_state(rng),
         optimizer=optimizer, n_components=n_components, n_epochs=n_epochs,
-        checkpoint_epochs=checkpoint_epochs, project=projector,
+        checkpoint_epochs=checkpoint_epochs, project=projector, window=window,
         refinement_schedule=refinement_schedule,
         exclude_graph_neighbors=exclude_graph_neighbors,
         repulsion_strength=repulsion_strength, **layout_options,
@@ -431,7 +749,7 @@ def _fit_modern_embedding(
     return np.asarray(values, dtype=np.float32).reshape(shape), history
 
 
-def _fit_neighbor_arrays(indices, distances, k, graph_options):
+def _fit_neighbor_arrays(indices, distances, k, graph_options, searched=False):
     if indices.dtype.kind == "f":
         if not np.all(np.isfinite(indices) & (indices == np.trunc(indices))):
             raise ValueError("precomputed_knn indices must contain integer values")
@@ -444,6 +762,7 @@ def _fit_neighbor_arrays(indices, distances, k, graph_options):
         indices.shape,
         k,
         graph_options=graph_options,
+        searched=searched,
     )
 
 
@@ -656,7 +975,9 @@ class UMAP(BaseEstimator, TransformerMixin):
     For an embedding, use dense features, sparse Euclidean, Manhattan,
     Chebyshev, or cosine features, or precomputed distances. An integer
     ``random_state`` in ``[0, 2**32 - 1]`` makes the serial layout repeatable.
-    The default ``init="spectral"`` uses the sampled graph to place its connected components.
+    The default ``init="auto"`` resolves as in umap-learn 0.6: ``"spectral"`` with the
+    compatibility layout and ``"recursive"`` otherwise. Spectral initialization uses the
+    sampled graph to place its connected components.
     For a connected graph the embedding dimension must be smaller than the
     number of samples. ``init`` can also be ``"random"`` or a finite
     NumPy array of shape ``(n_samples, n_components)`` with distinct rows
@@ -691,7 +1012,7 @@ class UMAP(BaseEstimator, TransformerMixin):
         n_components=2,
         n_neighbors=15,
         metric="euclidean",
-        init="spectral",
+        init="auto",
         random_state=None,
         n_jobs=-1,
         n_epochs=None,
@@ -729,6 +1050,8 @@ class UMAP(BaseEstimator, TransformerMixin):
         coarsen_on_layout_weights=True,
         metric_kwds=None,
         force_approximation_algorithm=False,
+        angular_rp_forest=False,
+        nearest_neighbor_backend="auto",
     ):
         self.n_components = n_components
         self.n_neighbors = n_neighbors
@@ -771,6 +1094,14 @@ class UMAP(BaseEstimator, TransformerMixin):
         self.recursive_init_kwds = recursive_init_kwds
         self.coarse_layout_weights = coarse_layout_weights
         self.coarsen_on_layout_weights = coarsen_on_layout_weights
+        self.angular_rp_forest = angular_rp_forest
+        self.nearest_neighbor_backend = nearest_neighbor_backend
+
+    def __setstate__(self, state):
+        # Estimators saved before these parameters were added use their defaults.
+        state.setdefault("angular_rp_forest", False)
+        state.setdefault("nearest_neighbor_backend", "auto")
+        super().__setstate__(state)
 
     def fit(self, X, y=None):
         """Fit the fuzzy graph and, in embedding mode, the training layout."""
@@ -876,8 +1207,6 @@ class UMAP(BaseEstimator, TransformerMixin):
         checkpoint_epochs = None
         if embedding_mode:
             modern = self._uses_modern_layout()
-            if modern and sparse_embedding:
-                raise NotImplementedError("sparse features require the compatibility layout")
             checkpoint_epochs = _epoch_checkpoints(self.n_epochs)
             embedding_options = self._embedding_options(
                 n_rows, densmap is not None, checkpoint_epochs, modern=modern
@@ -904,7 +1233,10 @@ class UMAP(BaseEstimator, TransformerMixin):
             initial_coordinates = self._embedding_init(
                 n_rows, embedding_options["n_components"], modern=modern
             )
-            spectral = isinstance(self.init, str) and self.init == "spectral"
+            # "auto" is spectral with the compatibility layout, as in umap-learn 0.6.
+            spectral = isinstance(self.init, str) and (
+                self.init == "spectral" or (self.init == "auto" and not modern)
+            )
         supplied_requested = self.precomputed_knn is not _DEFAULT_PRECOMPUTED_KNN
         if supplied_requested and hasattr(self, "_graph_transform_fit"):
             # Held-out search sees the newly validated input during a refit.
@@ -982,17 +1314,47 @@ class UMAP(BaseEstimator, TransformerMixin):
         ranked_sparse_graph = sparse_feature_layout and (
             embedding_mode or cutoff < np.inf or metric != "euclidean"
         )
+        pynnd_metric = None if sparse else _pynndescent_metric(metric)
         approximate_supported = (
-            not sparse and metric in ("euclidean", "cosine", "correlation")
+            not sparse and (metric in ("euclidean", "cosine", "correlation") or pynnd_metric is not None)
             and y is None and densmap is None and not self.output_dens and n_neighbors >= 2
         )
         approximate = supplied is None and (
             self.force_approximation_algorithm
             or (approximate_supported and _native._uses_approximate_search(n_rows, False))
         )
+        backend = getattr(self, "nearest_neighbor_backend", "auto")
+        if backend not in ("auto", "pynndescent", "rinnd"):
+            raise ValueError(
+                "nearest_neighbor_backend must be one of {'auto', 'pynndescent', 'rinnd'}"
+            )
+        use_rinnd = False
+        if supplied is None and not precomputed and y is None and densmap is None and not self.output_dens:
+            search_modern = modern if embedding_mode else (
+                self.optimizer in ("adam", "momentum")
+                or (self.compatibility_layout is not None and not self.compatibility_layout)
+            )
+            rinnd_eligible, rinnd_reason = _rinnd_eligibility(
+                X_checked, n_neighbors, self.metric, self.metric_kwds, not search_modern,
+            )
+            if backend == "rinnd" and not rinnd_eligible:
+                raise ValueError(f"RINND backend cannot be used: {rinnd_reason}")
+            if backend == "auto":
+                use_rinnd = rinnd_eligible and n_rows >= _RINND_MIN_SAMPLES
+            else:
+                use_rinnd = backend == "rinnd"
+        if use_rinnd:
+            approximate = False
+        sparse_approximate = (
+            sparse and not precomputed and supplied is None and metric in _SPARSE_APPROXIMATE_METRICS
+            and y is None and densmap is None and not self.output_dens and n_neighbors >= 2
+            and _native._uses_approximate_search(n_rows, bool(self.force_approximation_algorithm))
+        )
+        if sparse_approximate:
+            approximate = False
         graph_from_neighbors = (
             supplied is not None or cutoff < np.inf or (sparse and precomputed) or ranked_sparse_graph
-            or ranked_non_angular or configured_metric or approximate
+            or ranked_non_angular or configured_metric or approximate or sparse_approximate or use_rinnd
         )
         if supplied is not None:
             if y is not None:
@@ -1018,6 +1380,37 @@ class UMAP(BaseEstimator, TransformerMixin):
                 )
             if precomputed:
                 transform_fit = (X_checked.copy(), metric)
+        elif use_rinnd:
+            angular_forest = self.angular_rp_forest or self.metric in (
+                "cosine", "correlation", "dice", "jaccard", "ll_dirichlet", "hellinger",
+            )
+            # umap-learn draws RINND's seed from the fit's RandomState.
+            rng = check_random_state(self.random_state)
+            seed = int(rng.randint(np.iinfo(np.int32).max - 1))
+            normalize = self.metric == "cosine"
+            input_normalized = normalize and bool(np.all(
+                np.abs(np.einsum("ij,ij->i", X_checked, X_checked, dtype=np.float64) - 1.0) <= 1e-3
+            ))
+            feature_search_index = RinndFeatureIndex(
+                X_checked, n_neighbors, self.metric, seed=seed,
+                n_trees=max(4, min(8, 5 + int(round(n_rows ** 0.5 / 20.0)))),
+                n_iters=max(5, int(round(np.log2(n_rows)))),
+                max_candidates=max(20, min(60, int(1.5 * n_neighbors))),
+                normalize=normalize,
+                input_normalized=input_normalized,
+                n_jobs=self.n_jobs, angular=angular_forest,
+            )
+            if embedding_mode:
+                embedding_options["seed"] = rng
+            indices, distances = feature_search_index.training_ranks()
+            cut = (indices >= 0) & (distances >= cutoff)
+            removed = np.count_nonzero(cut)
+            indices[cut] = -1
+            distances[cut] = np.inf
+            components = _fit_neighbor_arrays(
+                indices, distances, n_neighbors, graph_options, searched=True,
+            )
+            transform_cutoff = cutoff
         elif approximate:
             if not approximate_supported:
                 raise NotImplementedError(
@@ -1025,9 +1418,20 @@ class UMAP(BaseEstimator, TransformerMixin):
                     "or correlation features with at least two effective neighbors"
                 )
             rng = check_random_state(self.random_state)
+            # A graph-only fit resolves the layout without the estimator's warning.
+            search_modern = modern if embedding_mode else (
+                self.optimizer in ("adam", "momentum")
+                or (self.compatibility_layout is not None and not self.compatibility_layout)
+            )
             feature_search_index = ApproximateFeatureIndex(
-                X_checked, n_neighbors, metric, 0,
+                X_checked, n_neighbors, metric if pynnd_metric is None else pynnd_metric[0], 0,
                 query_rows=first if inverse_rows is not None else None, rng=rng,
+                modern=search_modern,
+                pynndescent=None if pynnd_metric is None else pynnd_metric[1:],
+                n_threads=(
+                    1 if self.random_state is not None and not search_modern
+                    else _search_threads(self.n_jobs)
+                ),
             )
             if embedding_mode:
                 embedding_options["seed"] = rng
@@ -1039,7 +1443,10 @@ class UMAP(BaseEstimator, TransformerMixin):
                 removed = np.count_nonzero(cut)
                 indices[cut] = -1
                 distances[cut] = np.inf
-                components = _fit_neighbor_arrays(indices, distances, n_neighbors, graph_options)
+                # The search's ranks can hold small negative cosine distances.
+                components = _fit_neighbor_arrays(
+                    indices, distances, n_neighbors, graph_options, searched=True,
+                )
             transform_cutoff = cutoff
         elif packed_metric:
             transform_cutoff = cutoff
@@ -1089,6 +1496,34 @@ class UMAP(BaseEstimator, TransformerMixin):
                     X_checked.ravel().tolist(), n_rows, n_neighbors,
                     graph_options=(graph_options or (1.0, 1.0)) if embedding_mode else graph_options,
                 )
+        elif sparse_approximate:
+            # umap-learn's PyNNDescent index searches the sparse rows approximately.
+            rng = check_random_state(self.random_state)
+            search_modern = modern if embedding_mode else (
+                self.optimizer in ("adam", "momentum")
+                or (self.compatibility_layout is not None and not self.compatibility_layout)
+            )
+            feature_search_index = SparseApproximateFeatureIndex(
+                X_checked, n_neighbors, metric, rng, modern=search_modern,
+                n_threads=(
+                    1 if self.random_state is not None and not search_modern
+                    else _search_threads(self.n_jobs)
+                ),
+            )
+            if embedding_mode:
+                embedding_options["seed"] = rng
+            if cutoff == np.inf:
+                components = feature_search_index.training_graph(graph_options)
+            else:
+                indices, distances = feature_search_index.training_ranks()
+                cut = (indices >= 0) & (distances >= cutoff)
+                removed = np.count_nonzero(cut)
+                indices[cut] = -1
+                distances[cut] = np.inf
+                components = _fit_neighbor_arrays(
+                    indices, distances, n_neighbors, graph_options, searched=True,
+                )
+            transform_cutoff = cutoff
         elif ranked_sparse_graph:
             # Euclidean pairwise distances coalesce these validated entries
             # after widening their values, while the identity keeps them stored.
@@ -1136,6 +1571,9 @@ class UMAP(BaseEstimator, TransformerMixin):
             else:
                 components = _native._fit_dense_graph(*dense_args, graph_options=graph_options)
         graph = _csr_graph(components)
+        if embedding is not None and graph.nnz:
+            # The native embedding fit returns the graph before this cut.
+            _zero_unsampled(graph, embedding_options["n_epochs"], False)
         empty_continuous_graph = (
             graph.nnz == 0 and y is not None and self.target_metric != "categorical"
         )
@@ -1213,7 +1651,8 @@ class UMAP(BaseEstimator, TransformerMixin):
                     self.graph_ = graph
                 raise
         elif embedding is not None:
-            embedding[np.diff(graph.indptr) == 0] = np.nan
+            # Rows whose memberships were all cut count as isolated.
+            embedding[(graph > 0).getnnz(axis=1) == 0] = np.nan
         if embedding_mode and getattr(self, "output_dens", False):
             if densmap is not None and np.isnan(embedding).any():
                 self.graph_ = graph
@@ -1231,6 +1670,10 @@ class UMAP(BaseEstimator, TransformerMixin):
             self.embedding_list_ = (
                 history if inverse_rows is None else [layout[inverse_rows] for layout in history]
             )
+        # umap-learn's transform reuses the fit's resolved optimizer.
+        self._fit_optimizer = (
+            ("momentum" if self.optimizer == "momentum" else "adam") if modern and embedding_mode else None
+        )
         return self._store_fit(
             n_features, transform_fit, graph, n_neighbors, embedding,
             embedding_options=embedding_options if embedding_mode else None,
@@ -1507,6 +1950,11 @@ class UMAP(BaseEstimator, TransformerMixin):
             # The reference computes its pruning threshold even at zero epochs.
             has_weight = cutoff is None or np.any(queries < cutoff)
             np.float32(has_weight) / np.float32(0)
+        optimizer = getattr(self, "_fit_optimizer", None)
+        if optimizer is not None and not partial_fit:
+            return self._transform_modern_embedding(
+                training, queries, metric, ranked_columns, fit_epochs, optimizer, repulsion, negative_rate,
+            )
         coordinates = _native._transform_dense_embedding(
             [] if ranked_columns is not None else training.ravel().tolist(),
             training.shape[0],
@@ -1530,6 +1978,77 @@ class UMAP(BaseEstimator, TransformerMixin):
             **self._embedding_transform_options,
         )
         return np.asarray(coordinates, dtype=np.float32).reshape(queries.shape[0], n_components)
+
+    def _transform_modern_embedding(
+        self, training, queries, metric, ranked_columns, fit_epochs, optimizer, repulsion, negative_rate,
+    ):
+        """Place held-out rows as umap-learn 0.6 does after a modern fit."""
+        fitted = np.asarray(self.embedding_, dtype=np.float32)
+        n_query_rows = queries.shape[0]
+        n_fitted, n_components = fitted.shape
+        shape, row, col, data = _native._transform_dense_graph(
+            [] if ranked_columns is not None else training.ravel().tolist(),
+            training.shape[0],
+            queries.ravel().tolist(),
+            n_query_rows,
+            training.shape[1],
+            self.n_neighbors_,
+            "euclidean" if isinstance(metric, FeatureSearch) else metric,
+            local_connectivity=self.local_connectivity,
+            disconnection_distance=getattr(self, "_transform_cutoff", None),
+            ranked_columns=ranked_columns,
+            rank_ties=_rank_tied_dense_distances if self.unique or metric in _TIE_RANKED_METRICS else None,
+        )
+        graph = coo_matrix(
+            (
+                np.asarray(data, dtype=np.float32),
+                (np.asarray(row, dtype=np.int32), np.asarray(col, dtype=np.int32)),
+            ),
+            shape=tuple(shape),
+        )
+        coordinates = np.asarray(
+            _native._transform_initial_embedding(
+                (tuple(shape), row, col, data), fitted.ravel().tolist(), n_components,
+            ),
+            dtype=np.float32,
+        ).reshape(n_query_rows, n_components)
+        rng = check_random_state(self.transform_seed)
+        rng.randint(-2**31 + 1, 2**31 - 2, 3)
+        if fit_epochs is None:
+            n_epochs = 100 if graph.shape[0] <= 10000 else 30
+        else:
+            n_epochs = int(fit_epochs // 3.0)
+        graph.data[graph.data < (graph.data.max() / float(n_epochs))] = 0.0
+        graph.eliminate_zeros()
+        csr = graph.tocsr()
+        csr.eliminate_zeros()
+        csr.sort_indices()
+        options = self._embedding_transform_options
+        selection = int(_finite_float(self.negative_selection_range, "negative_selection_range"))
+        exclude = bool(self.exclude_graph_neighbors)
+        project = _transform_projector(
+            rng, coordinates.shape, fitted, selection, optimizer=optimizer, n_epochs=n_epochs,
+            a=options["a"], b=options["b"], gamma=repulsion,
+            neighbors=(csr.indptr, csr.indices) if exclude else None,
+        )
+        values = _native._transform_modern_layout(
+            (csr.shape, csr.indptr.tolist(), csr.indices.tolist(), csr.data.tolist()),
+            coordinates.ravel().tolist(),
+            fitted.ravel().tolist(),
+            optimizer=optimizer,
+            n_components=n_components,
+            n_epochs=n_epochs,
+            a=options["a"],
+            b=options["b"],
+            learning_rate=options["learning_rate"] / 4.0,
+            repulsion_strength=repulsion,
+            negative_sample_rate=negative_rate,
+            exclude_graph_neighbors=exclude,
+            transform_mode=n_query_rows != n_fitted,
+            project=project,
+            window=min(n_fitted, max(200, selection)),
+        )
+        return np.asarray(values, dtype=np.float32).reshape(n_query_rows, n_components)
 
     def update(self, X, ensure_all_finite=True):
         """Append feature rows and update the fitted embedding."""
@@ -1943,7 +2462,8 @@ class UMAP(BaseEstimator, TransformerMixin):
 
         if not isinstance(self.n_jobs, numbers.Integral) or self.n_jobs < -1 or self.n_jobs == 0:
             raise ValueError("n_jobs must be a positive integer or -1")
-        if self.n_jobs != 1 and self.random_state is not None:
+        if self.n_jobs != 1 and self.random_state is not None and not modern:
+            # umap-learn 0.6 reproduces the modern pipeline in parallel.
             warnings.warn(
                 f"n_jobs value {self.n_jobs} overridden to 1 by setting random_state. "
                 "Use no seed for parallelism.",
@@ -2008,7 +2528,7 @@ class UMAP(BaseEstimator, TransformerMixin):
                 return None
             if modern and self.init in ("recursive", "auto"):
                 return None
-            if self.init == "spectral":
+            if self.init == "spectral" or (self.init == "auto" and not modern):
                 return None
             if self.init in ("auto", "pca", "tswspectral", "recursive"):
                 raise NotImplementedError(f"init={self.init!r} is not implemented for embedding")

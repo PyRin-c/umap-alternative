@@ -5,7 +5,7 @@ from math import sqrt
 
 import numpy as np
 from scipy.linalg import svd
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_matrix, issparse
 from sklearn.utils.extmath import randomized_svd
 
 from . import _native
@@ -43,19 +43,36 @@ def _recursive_base(coordinates, depth):
     return (coordinates * (target / spans.astype(np.float64))).astype(np.float32)
 
 
-def _sampled_pca_anchor(features, n_components, rng, *, graph=None, sample_size=None):
-    # The projection draws one normal sketch with eight extra columns.
+def _anchor_sample(n_rows, n_components, rng, sample_size=None):
+    """Rows that carry PCA anchors, in training order, or None for every row."""
     sample_size = max(_ANCHOR_SAMPLE_SIZE if sample_size is None else sample_size, n_components)
-    sampled = len(features) > sample_size
-    # Accumulate the sampled rows in their original training order.
-    anchors = np.sort(rng.choice(len(features), size=sample_size, replace=False)) if sampled else None
-    sample = features[anchors] if sampled else features
-    # Accumulate column sums in float32, then divide and center in float64.
-    sample = np.ascontiguousarray(sample, dtype=np.float32)
-    center = sample.sum(axis=0, dtype=np.float32).astype(np.float64) / len(sample)
+    if n_rows <= sample_size:
+        return None
+    return np.sort(rng.choice(n_rows, size=sample_size, replace=False))
+
+
+def _sampled_pca_anchor(features, n_components, rng, *, sample_size=None):
+    """PCA scores of the anchor rows, scaled to [0, 10] by axis.
+
+    With `sample_size`, larger inputs first draw that many anchor rows.
+    """
+    if sample_size is not None:
+        rows = _anchor_sample(features.shape[0], n_components, rng, sample_size)
+        if rows is not None:
+            features = features[rows]
+    if issparse(features):
+        # Sparse rows are centered on SciPy's column means in their own
+        # precision after densifying.
+        center = np.asarray(features.mean(axis=0)).ravel()
+        centered = features.toarray() - center
+    else:
+        # Accumulate column sums in float32, then divide and center in float64.
+        sample = np.ascontiguousarray(features, dtype=np.float32)
+        center = sample.sum(axis=0, dtype=np.float32).astype(np.float64) / len(sample)
+        centered = sample.astype(np.float64) - center
+    # The projection draws one normal sketch with eight extra columns.
     left, values, _ = randomized_svd(
-        sample.astype(np.float64) - center,
-        n_components=n_components, n_oversamples=8, n_iter=1, random_state=rng,
+        centered, n_components=n_components, n_oversamples=8, n_iter=1, random_state=rng,
     )
     scores = np.ascontiguousarray(left * values, dtype=np.float32)
     spans = np.ptp(scores, axis=0)
@@ -63,13 +80,6 @@ def _sampled_pca_anchor(features, n_components, rng, *, graph=None, sample_size=
     scores -= scores.min(axis=0)
     scores /= spans
     scores *= 10.0
-    if sampled:
-        links = graph[:, anchors]
-        masses = np.asarray(links.sum(axis=1)).ravel()
-        placed = np.broadcast_to(scores.mean(axis=0), (len(features), n_components)).copy()
-        np.divide(links @ scores, masses[:, None], out=placed, where=masses[:, None] > 0)
-        placed[anchors] = scores
-        return placed
     return scores
 
 
@@ -150,22 +160,15 @@ def _recursive_partition(graph, n_parts, seed, *, layout_graph=None):
         if np.all(labels[pending] < 0):
             break
 
-    # A weakly attached row can copy the first known neighbor in CSR order.
-    # Sweep in row order while any of the pending rows can still acquire labels.
-    while np.any(labels[pending] < 0):
-        previous = np.count_nonzero(labels[pending] < 0)
-        for row in pending:
-            start, stop = graph.indptr[row:row + 2]
-            neighbors = labels[graph.indices[start:stop]]
-            known = neighbors[neighbors >= 0]
-            if len(known):
-                labels[row] = known[0]
-        if np.count_nonzero(labels[pending] < 0) == previous:
-            break
-
-    missing = np.flatnonzero(labels < 0)
-    if len(missing):
-        labels[missing] = _native._recursive_part_labels(seed.tolist(), missing.tolist(), n_parts)
+    # umap-learn's label_outliers: in row order, the first labeled vertex a
+    # last-in, first-out search of the neighborhood reaches, else a seeded draw.
+    if np.any(labels < 0):
+        labels = np.asarray(
+            _native._label_outliers(
+                graph.indptr.tolist(), graph.indices.tolist(), labels.tolist(), seed.tolist(),
+            ),
+            dtype=np.intp,
+        )
     return labels
 
 
@@ -209,6 +212,56 @@ def _aggregate_anchors(anchors, labels):
     return means.astype(np.float32)
 
 
+def _aggregate_sampled_anchors(anchors, labels, mask):
+    """Mean anchor of each part's sampled members, and the parts that have one.
+
+    `anchors` holds the rows of `mask` only. Parts without a sampled member
+    are dropped; the returned mask marks the kept parts, or is None once
+    every part has one.
+    """
+    if mask is None:
+        return _aggregate_anchors(anchors, labels), None
+    members = labels[mask]
+    counts = np.bincount(members, minlength=labels.max() + 1)
+    means = np.zeros((len(counts), anchors.shape[1]), dtype=np.float64)
+    inverse_counts = np.divide(1.0, counts, out=np.zeros(len(counts)), where=counts > 0)
+    np.add.at(means, members, anchors * inverse_counts[members, None])
+    kept = counts > 0
+    return means.astype(np.float32)[kept], (None if kept.all() else kept)
+
+
+def _fill_unsampled(graph, anchors, mask):
+    """Base-case anchors for every row: sampled rows keep theirs, the rest take
+    the weighted mean of their sampled neighbors, or else the sampled mean."""
+    filled = np.empty((graph.shape[0], anchors.shape[1]), dtype=np.float32)
+    filled[mask] = anchors
+    fallback = anchors.mean(axis=0)
+    for row in np.flatnonzero(~mask):
+        span = slice(graph.indptr[row], graph.indptr[row + 1])
+        neighbors, weights = graph.indices[span], graph.data[span]
+        keep = mask[neighbors]
+        total = weights[keep].sum()
+        filled[row] = (weights[keep] @ filled[neighbors[keep]]) / total if total > 0.0 else fallback
+    return filled
+
+
+def _share_partition(graph, n_parts, seed, share):
+    """Coarse-level parts: label propagation on the layout weights with the share rule."""
+    graph = graph.tocsr().sorted_indices()
+    degrees = np.asarray(graph.sum(axis=1)).ravel()
+    hubs = np.asarray(_native._recursive_hub_order(degrees.tolist())[-n_parts:], dtype=np.intp)
+    labels = np.full(graph.shape[0], -1, dtype=np.int64)
+    labels[hubs] = np.arange(n_parts)
+    labels = np.asarray(
+        _native._share_label_propagation(
+            graph.indptr.tolist(), graph.indices.tolist(), graph.data.astype(np.float32).tolist(),
+            labels.tolist(), float(share), 100, seed.tolist(),
+        ),
+        dtype=np.intp,
+    )
+    return np.searchsorted(np.unique(labels), labels)
+
+
 def _procrustes_unit_rms(coordinates):
     mean = coordinates.sum(axis=0, dtype=np.float32).astype(np.float64) / len(coordinates)
     centered = (coordinates - mean).astype(np.float32)
@@ -219,7 +272,7 @@ def _procrustes_unit_rms(coordinates):
     return centered / rms if rms != 0 else np.zeros_like(centered)
 
 
-def _expand_layout(graph, labels, child, anchor):
+def _expand_layout(graph, labels, child, anchor, mask=None):
     rows = graph.tocoo().row
     n_rows = len(labels)
     degrees = np.bincount(rows, graph.data, minlength=n_rows)
@@ -234,8 +287,9 @@ def _expand_layout(graph, labels, child, anchor):
     expanded = 0.5 * (expanded + averages)
     expanded -= expanded.mean(axis=0)
     expanded = expanded.astype(np.float32)
+    sampled = expanded if mask is None else expanded[mask]
     left, _, right = svd(
-        _procrustes_unit_rms(expanded).T @ _procrustes_unit_rms(anchor), lapack_driver="gesdd",
+        _procrustes_unit_rms(sampled).T @ _procrustes_unit_rms(anchor), lapack_driver="gesdd",
     )
     if np.linalg.det(left @ right) < 0:
         left[:, -1] *= -1
@@ -247,25 +301,36 @@ def _modern_recursive_initialization(graph, features, n_components, rng, options
     threshold = options.get("base_init_threshold", _BASE_INIT_THRESHOLD)
     if n_components > min(features.shape):
         raise NotImplementedError("recursive initialization requires enough rows and features for n_components")
-    if not np.isfinite(features).all():
+    if not np.isfinite(features.data if issparse(features) else features).all():
         raise ValueError("recursive PCA requires finite distances")
     coarse_epochs = options["n_embedding_epochs"]
     levels = []
     contraction_graph = graph
     sample_size = options.get("anchor_sample_size", _ANCHOR_SAMPLE_SIZE)
-    anchor = (
-        _sampled_pca_anchor(features, n_components, rng, graph=graph, sample_size=sample_size)
-        if len(features) > max(sample_size, n_components)
-        else _sampled_pca_anchor(features, n_components, rng)
-    )
-    anchors = [anchor]
+    # Above the sample size only the sampled rows carry anchors; the mask
+    # follows them down the levels.
+    rows = _anchor_sample(features.shape[0], n_components, rng, sample_size)
+    if rows is None:
+        mask = None
+        anchor = _sampled_pca_anchor(features, n_components, rng)
+    else:
+        mask = np.zeros(features.shape[0], dtype=np.bool_)
+        mask[rows] = True
+        anchor = _sampled_pca_anchor(features[rows], n_components, rng)
+    anchors, masks = [anchor], [mask]
+    share = options.get("label_propagation_share", 0.1)
     while graph.shape[0] > threshold:
         size = graph.shape[0]
         target = min(threshold, size // 2) if not levels else 2
         n_parts = max(2, size // ratio, target)
         seed = rng.randint(-2**31 + 1, 2**31 - 2, 3)
-        labels = _recursive_partition(contraction_graph, n_parts, seed, layout_graph=graph)
-        anchors.append(_aggregate_anchors(anchors[-1], labels))
+        if levels and weights != "fuzzy_union":
+            labels = _share_partition(graph, n_parts, seed, share)
+        else:
+            labels = _recursive_partition(contraction_graph, n_parts, seed, layout_graph=graph)
+        anchor, mask = _aggregate_sampled_anchors(anchors[-1], labels, masks[-1])
+        anchors.append(anchor)
+        masks.append(mask)
         child = None
         if n_parts > threshold or coarse_epochs:
             contraction_graph, child = _coarse_graphs(
@@ -276,7 +341,16 @@ def _modern_recursive_initialization(graph, features, n_components, rng, options
             break
         graph = child
         coarse_epochs = int(coarse_epochs * sqrt(2))
-    layout = _recursive_base(anchors[-1], depth=len(anchors))
+    base = anchors[-1]
+    if masks[-1] is not None:
+        # Without a coarse level, the sampled rows fill the input graph.
+        base_graph = levels[-1][2] if levels else graph
+        if base_graph is None:
+            _, base_graph = _coarse_graphs(
+                contraction_graph, levels[-1][1], n_parts, weights, options.get("remove_coarse_diagonal", False),
+            )
+        base = _fill_unsampled(base_graph.tocsr().sorted_indices(), base, masks[-1])
+    layout = _recursive_base(base, depth=len(anchors))
     policy = options.get("good_initialization_policy", "heuristic")
     for level in range(len(levels) - 1, -1, -1):
         parent, labels, child, budget = levels[level]
@@ -284,5 +358,5 @@ def _modern_recursive_initialization(graph, features, n_components, rng, options
             descendants = len(levels) - level - 1
             use_refinement = policy in ("always", "available") or (policy == "heuristic" and descendants >= 2)
             layout = refine(child, layout, budget, rng, depth=level + 1, use_refinement=use_refinement)
-        layout = _expand_layout(parent, labels, layout, anchors[level])
+        layout = _expand_layout(parent, labels, layout, anchors[level], masks[level])
     return layout

@@ -4,9 +4,10 @@ import numbers
 from math import sqrt
 
 import numpy as np
-from scipy.linalg import svd
+from scipy.linalg import qr, svd
 from scipy.sparse import csr_matrix, issparse
-from sklearn.utils.extmath import randomized_svd
+from sklearn.utils.extmath import svd_flip
+from sklearn.utils.validation import check_array
 
 from . import _native
 from ._curve import _finite_float
@@ -51,6 +52,29 @@ def _anchor_sample(n_rows, n_components, rng, sample_size=None):
     return np.sort(rng.choice(n_rows, size=sample_size, replace=False))
 
 
+def _matrix_product(left, right):
+    """Multiply matrices with fixed blocks and fused accumulation."""
+    result = _native._recursive_matrix_product(left, right, left.dtype == np.float32)
+    return np.frombuffer(result, dtype=left.dtype).reshape(left.shape[0], right.shape[1])
+
+
+def _randomized_pca_scores(centered, n_components, rng):
+    # One power iteration, with eight extra sketch columns. Preserve the
+    # transpose convention and sign choice used by the reference.
+    centered = check_array(centered)
+    transposed = centered.shape[0] < centered.shape[1]
+    matrix = centered.T if transposed else centered
+    sketch = rng.normal(size=(matrix.shape[1], n_components + 8)).astype(matrix.dtype, copy=False)
+    operand = _native._RecursivePcaMatrix(matrix, matrix.dtype == np.float32)
+    sample = np.frombuffer(operand.sample_range(sketch), dtype=matrix.dtype).reshape(matrix.shape[0], -1)
+    basis, _ = qr(sample, mode="economic", check_finite=False)
+    reduced = np.frombuffer(operand.project(basis.T), dtype=matrix.dtype).reshape(basis.shape[1], matrix.shape[1])
+    left, values, right = svd(reduced, full_matrices=False, lapack_driver="gesdd")
+    left, right = svd_flip(_matrix_product(basis, left).copy(), right, u_based_decision=not transposed)
+    vectors = right.T if transposed else left
+    return vectors[:, :n_components] * values[:n_components]
+
+
 def _sampled_pca_anchor(features, n_components, rng, *, sample_size=None):
     """PCA scores of the anchor rows, scaled to [0, 10] by axis.
 
@@ -69,12 +93,9 @@ def _sampled_pca_anchor(features, n_components, rng, *, sample_size=None):
         # Accumulate column sums in float32, then divide and center in float64.
         sample = np.ascontiguousarray(features, dtype=np.float32)
         center = sample.sum(axis=0, dtype=np.float32).astype(np.float64) / len(sample)
-        centered = sample.astype(np.float64) - center
-    # The projection draws one normal sketch with eight extra columns.
-    left, values, _ = randomized_svd(
-        centered, n_components=n_components, n_oversamples=8, n_iter=1, random_state=rng,
-    )
-    scores = np.ascontiguousarray(left * values, dtype=np.float32)
+        centered = sample.astype(np.float64)
+        centered -= center
+    scores = np.ascontiguousarray(_randomized_pca_scores(centered, n_components, rng), dtype=np.float32)
     spans = np.ptp(scores, axis=0)
     spans[spans == 0] = 1.0
     scores -= scores.min(axis=0)
@@ -289,11 +310,13 @@ def _expand_layout(graph, labels, child, anchor, mask=None):
     expanded = expanded.astype(np.float32)
     sampled = expanded if mask is None else expanded[mask]
     left, _, right = svd(
-        _procrustes_unit_rms(sampled).T @ _procrustes_unit_rms(anchor), lapack_driver="gesdd",
+        _matrix_product(_procrustes_unit_rms(sampled).T, _procrustes_unit_rms(anchor)), lapack_driver="gesdd",
     )
-    if np.linalg.det(left @ right) < 0:
+    rotation = _matrix_product(left, right)
+    if np.linalg.det(rotation) < 0:
         left[:, -1] *= -1
-    return expanded @ (left @ right)
+        rotation = _matrix_product(left, right)
+    return _matrix_product(expanded, rotation).copy()
 
 
 def _modern_recursive_initialization(graph, features, n_components, rng, options, ratio, weights, refine):

@@ -1,3 +1,4 @@
+mod recursive_pca;
 mod rinnd_backend;
 
 use pyo3::exceptions::{
@@ -2977,6 +2978,11 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<NativeSparseApproximateIndex>()?;
     module.add_class::<rinnd_backend::NativeRinndIndex>()?;
     module.add_function(wrap_pyfunction!(_debug_modern_samples, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        recursive_pca::_recursive_matrix_product,
+        module
+    )?)?;
+    module.add_class::<recursive_pca::RecursivePcaMatrix>()?;
     module.add_function(wrap_pyfunction!(_recursive_part_labels, module)?)?;
     module.add_function(wrap_pyfunction!(_recursive_hub_order, module)?)?;
     module.add_function(wrap_pyfunction!(_fit_dense_categorical_graph, module)?)?;

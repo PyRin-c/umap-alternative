@@ -19,6 +19,10 @@ FIXTURE = (
     / f"reference/fixtures/umap-learn-0.6.0-modern-recursive-rounding-{PLATFORM}-x86_64.json"
 )
 REFERENCE = json.loads(FIXTURE.read_text(encoding="utf-8"))
+# The fixed PCA reduction reproduces the Windows reference on both platforms.
+PCA_REFERENCE = json.loads(
+    FIXTURE.with_name("umap-learn-0.6.0-modern-recursive-rounding-windows-x86_64.json").read_text(encoding="utf-8")
+)["mixed_scale_pca"]
 
 
 def replay(graph_record, values, case, seed):
@@ -64,7 +68,7 @@ def test_recursive_star_before_outer_normalization(case):
     check_layout_bits(actual, case["layout_bits"])
 
 
-@pytest.mark.parametrize("case", REFERENCE["mixed_scale_pca"], ids=lambda case: str(case["seed"]))
+@pytest.mark.parametrize("case", PCA_REFERENCE, ids=lambda case: str(case["seed"]))
 def test_recursive_full_pca_keeps_the_weak_axis(case):
     seed = case["seed"]
     values = np.random.RandomState(seed).normal(size=(129, 3)).astype(np.float32)

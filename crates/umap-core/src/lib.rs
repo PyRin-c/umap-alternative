@@ -20,6 +20,7 @@ mod numeric;
 pub mod optimize;
 pub mod packed;
 pub mod parametric;
+pub mod recursive_arithmetic;
 pub mod recursive_labels;
 pub mod rng;
 pub mod row_distances;

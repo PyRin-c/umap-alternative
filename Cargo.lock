@@ -360,14 +360,14 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "umap-capi"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "umap-core",
 ]
 
 [[package]]
 name = "umap-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "umap-python"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "pyo3",
  "rayon",

@@ -41,7 +41,14 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: uv run --no-sync cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: uv run --no-sync cargo test --workspace --locked
-      - run: uv run --no-sync pytest
+      - name: Test the editable package in an isolated Python process
+        id: pytest
+        run: uv run --no-sync python -I -m pytest
+      - name: Report the Linux fixture runtime on failure
+        if: failure() && runner.os == 'Linux' && steps.pytest.conclusion == 'failure'
+        run: |
+          lscpu | grep -E 'Model name|Vendor ID'
+          uv run --no-sync python -I -c 'import scipy.linalg; import numpy; numpy.show_runtime()'
       - run: uv run --no-sync python scripts/release_build.py cargo build --release --locked -p umap-capi
       - name: Verify the C ABI on Linux
         if: runner.os == 'Linux'

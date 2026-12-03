@@ -6,11 +6,12 @@ from math import isqrt
 
 import numpy as np
 from scipy.linalg import eigh
-from scipy.sparse import csr_matrix, diags, eye
+from scipy.sparse import csr_matrix, diags, eye, issparse
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import eigsh
 from sklearn.manifold import SpectralEmbedding
 from sklearn.metrics import pairwise_distances
+
 
 
 def _spectral_initialization(
@@ -122,11 +123,59 @@ def _disconnected_spectral_initialization(graph, features, metric, n_components,
     return _scale_and_perturb(coordinates, rng)
 
 
+# umap-learn calls these through a fastmath wrapper (pairwise_special_metric).
+_SPECIAL_CENTROID_METRICS = ("hellinger", "poincare", "symmetric_kl")
+
+
+def _centroid_distance_function(metric):
+    # umap-learn measures centroids with its own distance functions, one pair
+    # at a time, so the distances keep their summation order.
+    from . import distances
+    from ._feature_search import FeatureSearch
+
+    if isinstance(metric, FeatureSearch) and metric.name in _SPECIAL_CENTROID_METRICS:
+        return partial(_wrapped_distance, name=metric.name, kwargs=dict(metric.kwds))
+
+    return {
+        "euclidean": distances.euclidean,
+        "manhattan": distances.manhattan,
+        "chebyshev": distances.chebyshev,
+        "cosine": distances.cosine,
+        "correlation": distances.correlation,
+        "canberra": distances.canberra,
+        "braycurtis": distances.bray_curtis,
+    }.get(metric, metric)
+
+
+def _wrapped_distance(x, y, *, name, kwargs):
+    from . import distances
+
+    return distances._configured_distance(x, y, name, kwargs, wrapped=True)
+
+
+# For sparse features umap-learn passes scikit-learn the metric's name (the
+# names umap-learn's sparse distances share with scikit-learn), so these use
+# scikit-learn's own implementations; any other sparse metric is an error.
+_SPARSE_CENTROID_METRICS = (
+    "braycurtis", "canberra", "chebyshev", "correlation", "cosine", "dice", "euclidean", "hamming",
+    "jaccard", "manhattan", "matching", "minkowski", "rogerstanimoto", "russellrao", "sokalsneath",
+)
+
+
 def _centroid_distances(features, metric, groups):
     centroids = np.array(
         [np.asarray(features[rows].mean(axis=0)).ravel() for rows in groups], dtype=np.float64,
     )
-    return pairwise_distances(centroids, metric=metric)
+    if issparse(features):
+        from ._feature_search import FeatureSearch
+
+        name, kwargs = (metric.name, dict(metric.kwds)) if isinstance(metric, FeatureSearch) else (metric, {})
+        if name not in _SPARSE_CENTROID_METRICS:
+            raise NotImplementedError(
+                "Multicomponent layout for custom sparse metrics is not implemented at this time."
+            )
+        return pairwise_distances(centroids, metric=name, **kwargs)
+    return pairwise_distances(centroids, metric=_centroid_distance_function(metric))
 
 
 def _mean_precomputed_distances(features, _metric, groups):

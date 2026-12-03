@@ -23,7 +23,8 @@ use crate::neighbors::{
 };
 
 pub use crate::fuzzy_graph::supplied_neighbors::{
-    SuppliedNeighborsGraphError, fit_sparse_precomputed_ranked_graph, fit_supplied_neighbors_graph,
+    SuppliedNeighborsGraphError, fit_searched_neighbors_graph, fit_sparse_precomputed_ranked_graph,
+    fit_supplied_neighbors_graph,
 };
 
 /// Errors returned while fitting a dense fuzzy graph.

@@ -13,3 +13,6 @@ crate-type = ["cdylib"]
 [dependencies]
 pyo3 = "0.30.1"
 umap-core = { path = "../umap-core" }
+# The vendored rinnd 0.4.4 core backs nearest_neighbor_backend="rinnd".
+rinnd-core = { path = "../../vendor/rinnd-core" }
+rayon = "=1.10.0"

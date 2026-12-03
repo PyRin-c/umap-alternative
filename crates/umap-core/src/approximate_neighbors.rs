@@ -12,12 +12,97 @@ use std::fmt;
 use crate::neighbors::{DistanceMetric, KnnError, Neighbor};
 use crate::rng::{Mt19937, draw_negative_seed, sample_absolute_vertex};
 
+/// Define a function whose body also runs compiled for AVX and FMA when the
+/// CPU has them. Without the target feature, `f32::mul_add` is a library call
+/// per element; in the second copy (closures defined in the body inherit the
+/// features) it is the fused instruction and the lanes vectorize. The result
+/// is the same either way, because `mul_add` always rounds once.
+macro_rules! fused_kernel {
+    ($(#[$meta:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty $body:block) => {
+        $(#[$meta])*
+        $vis fn $name($($arg: $ty),*) -> $ret {
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx,fma")]
+                fn fused($($arg: $ty),*) -> $ret $body
+                if std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("fma") {
+                    // SAFETY: the runtime check covers both enabled target features.
+                    return unsafe { fused($($arg),*) };
+                }
+            }
+            $body
+        }
+    };
+}
+pub(crate) use fused_kernel;
+
+pub(crate) use crate::cpu_profile::narrow_reduction;
+
+/// Whether umap-learn's kernels are compiled for baseline x86-64 (SSE2).
+/// Their float32 reductions then use two 4-lane accumulators over blocks of
+/// eight and finish one element at a time, without fused multiply-adds.
+#[inline]
+pub(crate) fn narrow_kernels() -> bool {
+    crate::cpu_profile::cpu_profile() == crate::cpu_profile::CpuProfile::Generic
+}
+
+/// Whether the explicit AVX kernels apply: the reference fuses multiply-adds
+/// and groups 32 lanes, and this CPU has AVX and FMA.
+#[inline]
+pub(crate) fn wide_fused_kernels() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::cpu_profile::cpu_profile().fused()
+            && !narrow_kernels()
+            && std::is_x86_feature_detected!("avx")
+            && std::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// `self * b + c` rounded as umap-learn's compiled kernels round it: one
+/// rounding where they fuse multiply-adds, otherwise the product first.
+pub(crate) trait ReferenceMulAdd: Copy {
+    fn ref_mul_add(self, b: Self, c: Self) -> Self;
+}
+
+impl ReferenceMulAdd for f32 {
+    #[inline(always)]
+    fn ref_mul_add(self, b: f32, c: f32) -> f32 {
+        if crate::cpu_profile::cpu_profile().fused() {
+            self.mul_add(b, c)
+        } else {
+            self * b + c
+        }
+    }
+}
+
+impl ReferenceMulAdd for f64 {
+    #[inline(always)]
+    fn ref_mul_add(self, b: f64, c: f64) -> f64 {
+        if crate::cpu_profile::cpu_profile().fused() {
+            self.mul_add(b, c)
+        } else {
+            self * b + c
+        }
+    }
+}
+
 mod cosine;
 mod cosine_refine;
+mod nn_descent;
 mod projection;
+mod pynnd_metric;
 mod query;
+mod reference_forest;
+mod sparse_metric;
 pub use projection::training_projection_leaves;
+pub use pynnd_metric::PynndMetric;
 pub use query::DenseApproximateQueryIndex;
+pub use sparse_metric::SparseMetric;
 
 const SMALL_DATA_LIMIT: usize = 4096;
 const MAX_CANDIDATES: usize = 60;
@@ -141,6 +226,8 @@ pub struct DenseApproximateIndex<'a> {
     seed: u32,
     fit_ranks: RankedNeighbors,
     search: QuerySearch,
+    /// Set for PyNNDescent's generic-path metrics, which `metric` cannot name.
+    pynnd: Option<PynndMetric>,
 }
 
 enum QuerySearch {
@@ -170,6 +257,8 @@ impl<'a> DenseApproximateIndex<'a> {
             metric,
             seed,
             &mut Mt19937::new(seed),
+            false,
+            1,
         )
     }
 
@@ -182,6 +271,37 @@ impl<'a> DenseApproximateIndex<'a> {
         width: usize,
         metric: DistanceMetric,
         caller: &mut Mt19937,
+    ) -> Result<Self, ApproximateSearchError> {
+        Self::build_with_rng_for_layout(data, n_rows, n_features, width, metric, caller, false)
+    }
+
+    /// [`Self::build_with_rng`] with the search settings umap-learn 0.6 uses for
+    /// its layout: `modern` selects those of `compatibility_layout=False`, which
+    /// build at most 8 trees and join at most `1.5 * width` candidates.
+    pub fn build_with_rng_for_layout(
+        data: &'a [f32],
+        n_rows: usize,
+        n_features: usize,
+        width: usize,
+        metric: DistanceMetric,
+        caller: &mut Mt19937,
+        modern: bool,
+    ) -> Result<Self, ApproximateSearchError> {
+        Self::build_with_rng_for_threads(data, n_rows, n_features, width, metric, caller, modern, 1)
+    }
+
+    /// [`Self::build_with_rng_for_layout`] as PyNNDescent builds it with
+    /// `n_threads` Numba threads. The neighbors depend on the thread count.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_rng_for_threads(
+        data: &'a [f32],
+        n_rows: usize,
+        n_features: usize,
+        width: usize,
+        metric: DistanceMetric,
+        caller: &mut Mt19937,
+        modern: bool,
+        n_threads: usize,
     ) -> Result<Self, ApproximateSearchError> {
         let fallback_seed = if metric == DistanceMetric::Euclidean || metric.is_angular() {
             0
@@ -196,9 +316,12 @@ impl<'a> DenseApproximateIndex<'a> {
             metric,
             fallback_seed,
             caller,
+            modern,
+            n_threads,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_index(
         data: &'a [f32],
         n_rows: usize,
@@ -207,6 +330,8 @@ impl<'a> DenseApproximateIndex<'a> {
         metric: DistanceMetric,
         seed: u32,
         caller: &mut Mt19937,
+        modern: bool,
+        n_threads: usize,
     ) -> Result<Self, ApproximateSearchError> {
         let input = DenseRows::training(data, n_rows, n_features)?;
         if width < 2 {
@@ -226,7 +351,131 @@ impl<'a> DenseApproximateIndex<'a> {
         let k = width.min(n_rows - 1);
         let rounds = (((n_rows as f64).log2()).round() as usize).max(5);
         let mut streams = ApproximateStreams::draw(caller);
-        let (tree, mut ranks) = seed_forest(data, metric, k, seed, &mut streams)?;
+        let (search, ranks) = if let Some(kind) = reference_search_distance(metric) {
+            let settings = SearchSettings::new(n_rows, width, modern, n_threads);
+            let leaves = forest_leaves(data, metric.is_angular(), k, streams.projection, settings);
+            let graph = nn_descent::nn_descent(
+                data,
+                kind,
+                &leaves,
+                k,
+                &mut streams.fill,
+                settings.max_candidates,
+                rounds,
+                NN_DESCENT_DELTA,
+                settings.n_threads,
+                |_, _| {},
+            );
+            let ranks = sorted_training_ranks(&graph, kind);
+            let search = QuerySearch::Prepared(query::PreparedQuery::from_refinement(
+                data,
+                &graph,
+                k,
+                streams.query,
+                query::SearchMetric::Named(metric),
+            ));
+            (search, ranks)
+        } else {
+            Self::seed_and_refine(data, metric, k, seed, rounds, &mut streams)?
+        };
+        for (row, rank) in ranks.iter().enumerate() {
+            fit_ranks.extend_training(row, rank, k);
+        }
+        if metric == DistanceMetric::Cosine {
+            for distance in &mut fit_ranks.distances {
+                *distance = cosine::distance(*distance);
+            }
+        }
+        Ok(Self {
+            data: features,
+            n_rows,
+            n_features,
+            metric,
+            seed,
+            fit_ranks,
+            search,
+            pynnd: None,
+        })
+    }
+
+    /// Build as umap-learn 0.6's PyNNDescent index does for one of its
+    /// generic-path metrics (Manhattan, Minkowski, Canberra, Hellinger, the
+    /// support metrics and others), from the caller's MT19937 state, with
+    /// `n_threads` Numba threads. The fitted and queried distances are the
+    /// reported (corrected) ones.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_pynndescent(
+        data: &'a [f32],
+        n_rows: usize,
+        n_features: usize,
+        width: usize,
+        metric: PynndMetric,
+        caller: &mut Mt19937,
+        modern: bool,
+        n_threads: usize,
+    ) -> Result<Self, ApproximateSearchError> {
+        let data_rows = DenseRows::training(data, n_rows, n_features)?;
+        if width < 2 {
+            return Err(ApproximateSearchError::RankShape);
+        }
+        let mut fit_ranks = RankedNeighbors::with_capacity(n_rows, width)?;
+        let k = width.min(n_rows - 1);
+        let rounds = (((n_rows as f64).log2()).round() as usize).max(5);
+        let mut streams = ApproximateStreams::draw(caller);
+        let kind = nn_descent::SearchDistance::Pynnd(metric);
+        let settings = SearchSettings::new(n_rows, width, modern, n_threads);
+        let leaves = forest_leaves(
+            data_rows,
+            metric.is_angular(),
+            k,
+            streams.projection,
+            settings,
+        );
+        let graph = nn_descent::nn_descent(
+            data_rows,
+            kind,
+            &leaves,
+            k,
+            &mut streams.fill,
+            settings.max_candidates,
+            rounds,
+            NN_DESCENT_DELTA,
+            settings.n_threads,
+            |_, _| {},
+        );
+        let ranks = sorted_training_ranks(&graph, kind);
+        let search = QuerySearch::Prepared(query::PreparedQuery::from_refinement(
+            data_rows,
+            &graph,
+            k,
+            streams.query,
+            query::SearchMetric::Pynnd(metric),
+        ));
+        for (row, rank) in ranks.iter().enumerate() {
+            fit_ranks.extend_training(row, rank, k);
+        }
+        Ok(Self {
+            data: Cow::Borrowed(data),
+            n_rows,
+            n_features,
+            metric: DistanceMetric::Euclidean,
+            seed: 0,
+            fit_ranks,
+            search,
+            pynnd: Some(metric),
+        })
+    }
+
+    fn seed_and_refine(
+        data: DenseRows<'_>,
+        metric: DistanceMetric,
+        k: usize,
+        seed: u32,
+        rounds: usize,
+        streams: &mut ApproximateStreams,
+    ) -> Result<(QuerySearch, Vec<Vec<TrainingNeighbor>>), ApproximateSearchError> {
+        let n_rows = data.n_rows;
+        let (tree, mut ranks) = seed_forest(data, metric, k, seed, streams)?;
         let search = if let Some(tree) = tree {
             refine_supplied(data, metric, &mut ranks, k, rounds)?;
             QuerySearch::Generic {
@@ -245,7 +494,7 @@ impl<'a> DenseApproximateIndex<'a> {
             } else {
                 refine(data, metric, &mut ranks, k, rounds, n_rows * k / 1_000)?;
             }
-            QuerySearch::Prepared(query::PreparedQuery::from_refinement(
+            QuerySearch::Prepared(query::PreparedQuery::from_ranks(
                 data,
                 &ranks,
                 k,
@@ -253,23 +502,17 @@ impl<'a> DenseApproximateIndex<'a> {
                 metric,
             ))
         };
-        for (row, rank) in ranks.iter().enumerate() {
-            fit_ranks.extend_training(row, rank, k);
+        Ok((search, ranks))
+    }
+
+    /// Diagnostics: the prepared search graph's links per row and each
+    /// row's prepared position.
+    #[doc(hidden)]
+    pub fn debug_search_graph(&self) -> Option<DebugSearchGraph<'_>> {
+        match &self.search {
+            QuerySearch::Prepared(prepared) => Some(prepared.debug_graph()),
+            QuerySearch::Generic { .. } => None,
         }
-        if metric == DistanceMetric::Cosine {
-            for distance in &mut fit_ranks.distances {
-                *distance = cosine::distance(*distance);
-            }
-        }
-        Ok(Self {
-            data: features,
-            n_rows,
-            n_features,
-            metric,
-            seed,
-            fit_ranks,
-            search,
-        })
     }
 
     /// Requested-width arrays for `fit_supplied_neighbors_graph`.
@@ -292,6 +535,7 @@ impl<'a> DenseApproximateIndex<'a> {
             seed: self.seed,
             fit_ranks: self.fit_ranks,
             search: self.search,
+            pynnd: self.pynnd,
         }
     }
 
@@ -326,7 +570,10 @@ impl<'a> DenseApproximateIndex<'a> {
         let queries = DenseRows::new(queries, n_query_rows, data.n_features)?;
         let (edges, tree) = match &self.search {
             QuerySearch::Prepared(search) => {
-                let epsilon = if self.metric.is_angular() { 0.24 } else { 0.12 };
+                let angular = self
+                    .pynnd
+                    .map_or(self.metric.is_angular(), PynndMetric::is_angular);
+                let epsilon = if angular { 0.24 } else { 0.12 };
                 return search.query(data, queries, width, epsilon);
             }
             QuerySearch::Generic { edges, tree } => (edges, tree),
@@ -378,6 +625,333 @@ impl<'a> DenseApproximateIndex<'a> {
     }
 }
 
+/// One heap snapshot from [`debug_nn_descent_stages`]: the stage name and the
+/// row-major indices, search distances and unexplored flags in heap order.
+pub type DebugHeapStage = (String, Vec<i32>, Vec<f32>, Vec<u8>);
+
+/// The prepared search graph's links per row and each row's prepared position.
+pub type DebugSearchGraph<'a> = (&'a [Vec<usize>], Option<&'a [usize]>);
+
+/// Diagnostics for comparing the training graph with the reference stage by
+/// stage. Runs NN-descent on the supplied leaves and returns the unsorted
+/// heaps after each stage, followed by the sorted result. Cosine rows are
+/// unit-normalized first, as in training.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn debug_nn_descent_stages(
+    training: &[f32],
+    n_rows: usize,
+    n_features: usize,
+    cosine_metric: bool,
+    size: usize,
+    rng_state: [i64; 3],
+    leaves: &[Vec<usize>],
+    max_candidates: usize,
+    n_iters: usize,
+) -> Result<Vec<DebugHeapStage>, ApproximateSearchError> {
+    let input = DenseRows::training(training, n_rows, n_features)?;
+    let features = if cosine_metric {
+        cosine::normalized_training(input.data, n_features)
+    } else {
+        input.data.to_vec()
+    };
+    let data = DenseRows {
+        data: &features,
+        normalized_cosine: cosine_metric,
+        ..input
+    };
+    let kind = if cosine_metric {
+        nn_descent::SearchDistance::AlternativeDot
+    } else {
+        nn_descent::SearchDistance::SquaredEuclidean
+    };
+    let mut stages = Vec::new();
+    let mut rng_state = rng_state;
+    let graph = nn_descent::nn_descent(
+        data,
+        kind,
+        leaves,
+        size,
+        &mut rng_state,
+        max_candidates,
+        n_iters,
+        NN_DESCENT_DELTA,
+        1,
+        |stage, heap| {
+            stages.push((
+                format!("{stage:?}"),
+                heap.indices.clone(),
+                heap.distances.clone(),
+                heap.flags.clone(),
+            ));
+        },
+    );
+    stages.push((
+        "Sorted".to_owned(),
+        graph.indices,
+        graph.distances,
+        graph.flags,
+    ));
+    Ok(stages)
+}
+
+/// Diagnostics: the training forest's leaves, tree by tree, for `k`
+/// non-self neighbors and the caller's projection scalar.
+#[doc(hidden)]
+pub fn debug_forest_leaves(
+    training: &[f32],
+    n_rows: usize,
+    n_features: usize,
+    cosine_metric: bool,
+    k: usize,
+    projection: u64,
+) -> Result<Vec<Vec<usize>>, ApproximateSearchError> {
+    let input = DenseRows::training(training, n_rows, n_features)?;
+    let features = if cosine_metric {
+        cosine::normalized_training(input.data, n_features)
+    } else {
+        input.data.to_vec()
+    };
+    let data = DenseRows {
+        data: &features,
+        normalized_cosine: cosine_metric,
+        ..input
+    };
+    Ok(forest_leaves(
+        data,
+        cosine_metric,
+        k,
+        projection,
+        SearchSettings::new(n_rows, k, false, 1),
+    ))
+}
+
+/// Early-termination fraction of the reference NN-descent.
+const NN_DESCENT_DELTA: f64 = 0.001;
+/// Leaf-size cap and depth limit of the reference's initialization forest.
+const MAX_FOREST_LEAF_SIZE: usize = 256;
+const MAX_FOREST_DEPTH: usize = 200;
+
+/// The metrics whose training graph follows the reference NN-descent.
+fn reference_search_distance(metric: DistanceMetric) -> Option<nn_descent::SearchDistance> {
+    match metric {
+        DistanceMetric::Euclidean => Some(nn_descent::SearchDistance::SquaredEuclidean),
+        DistanceMetric::Cosine => Some(nn_descent::SearchDistance::AlternativeDot),
+        _ => None,
+    }
+}
+
+/// The forest size and candidate cap umap-learn 0.6 passes to the search.
+#[derive(Clone, Copy)]
+struct SearchSettings {
+    n_trees: usize,
+    max_candidates: usize,
+    /// Numba's thread count, which splits NN-descent's work.
+    n_threads: usize,
+}
+
+impl SearchSettings {
+    fn new(n_rows: usize, n_neighbors: usize, modern: bool, n_threads: usize) -> Self {
+        let trees_from_rows = 5 + ((n_rows as f64).sqrt() / 20.0).round_ties_even() as usize;
+        if modern {
+            Self {
+                n_trees: trees_from_rows.clamp(4, 8),
+                max_candidates: ((1.5 * n_neighbors as f64) as usize).clamp(20, MAX_CANDIDATES),
+                n_threads,
+            }
+        } else {
+            Self {
+                n_trees: trees_from_rows.min(64),
+                max_candidates: MAX_CANDIDATES,
+                n_threads,
+            }
+        }
+    }
+}
+
+/// The initialization forest's leaves, tree by tree.
+/// Training neighbors of sparse rows as umap-learn 0.6's PyNNDescent index
+/// finds them (its sparse NN-descent).
+pub struct SparseApproximateIndex {
+    fit_ranks: RankedNeighbors,
+    indptr: Vec<usize>,
+    indices: Vec<usize>,
+    data: Vec<f32>,
+    n_features: usize,
+    metric: SparseMetric,
+    search: query::PreparedQuery,
+}
+
+impl SparseApproximateIndex {
+    /// Build from canonical CSR rows (sorted columns, no duplicates) and the
+    /// caller's MT19937 state, with `n_threads` Numba threads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        indptr: Vec<usize>,
+        indices: Vec<usize>,
+        data: Vec<f32>,
+        n_features: usize,
+        width: usize,
+        metric: SparseMetric,
+        caller: &mut Mt19937,
+        modern: bool,
+        n_threads: usize,
+    ) -> Result<Self, ApproximateSearchError> {
+        let n_rows = indptr.len().saturating_sub(1);
+        if n_rows < 2
+            || indptr[0] != 0
+            || indptr[n_rows] != indices.len()
+            || indices.len() != data.len()
+            || indptr.windows(2).any(|pair| pair[0] > pair[1])
+            || indices.iter().any(|&column| column >= n_features)
+        {
+            return Err(ApproximateSearchError::RankShape);
+        }
+        if width < 2 {
+            return Err(ApproximateSearchError::RankShape);
+        }
+        let rows = sparse_metric::SparseRows {
+            indptr: &indptr,
+            indices: &indices,
+            data: &data,
+            n_rows,
+            n_features,
+        };
+        let mut fit_ranks = RankedNeighbors::with_capacity(n_rows, width)?;
+        let k = width.min(n_rows - 1);
+        let rounds = (((n_rows as f64).log2()).round() as usize).max(5);
+        let mut streams = ApproximateStreams::draw(caller);
+        let settings = SearchSettings::new(n_rows, width, modern, n_threads);
+        let leaf_size = MIN_LEAF_SIZE.max(MAX_FOREST_LEAF_SIZE.min(k.saturating_mul(5)));
+        let leaves = reference_forest::sparse_forest_leaves(
+            rows,
+            streams.projection,
+            settings.n_trees,
+            leaf_size,
+            MAX_FOREST_DEPTH,
+            metric.is_angular(),
+        );
+        let graph = nn_descent::nn_descent_sparse(
+            rows,
+            metric,
+            &leaves,
+            k,
+            &mut streams.fill,
+            settings.max_candidates,
+            rounds,
+            NN_DESCENT_DELTA,
+            settings.n_threads,
+        );
+        let ranks = sorted_training_ranks(&graph, nn_descent::SearchDistance::Sparse(metric));
+        for (row, rank) in ranks.iter().enumerate() {
+            fit_ranks.extend_training(row, rank, k);
+        }
+        let search =
+            query::PreparedQuery::from_sparse_refinement(rows, &graph, k, streams.query, metric);
+        Ok(Self {
+            fit_ranks,
+            indptr,
+            indices,
+            data,
+            n_features,
+            metric,
+            search,
+        })
+    }
+
+    /// Search canonical CSR query rows (epsilon 0.24 for cosine, 0.12
+    /// otherwise), returning `width` ranks per row.
+    pub fn query(
+        &self,
+        indptr: &[usize],
+        indices: &[usize],
+        data: &[f32],
+        width: usize,
+    ) -> Result<RankedNeighbors, ApproximateSearchError> {
+        let n_queries = indptr.len().saturating_sub(1);
+        if indptr.first().copied() != Some(0)
+            || indptr[n_queries] != indices.len()
+            || indices.len() != data.len()
+            || indptr.windows(2).any(|pair| pair[0] > pair[1])
+            || indices.iter().any(|&column| column >= self.n_features)
+            || !(1..=self.fit_ranks.width).contains(&width)
+        {
+            return Err(ApproximateSearchError::RankShape);
+        }
+        let training = sparse_metric::SparseRows {
+            indptr: &self.indptr,
+            indices: &self.indices,
+            data: &self.data,
+            n_rows: self.indptr.len() - 1,
+            n_features: self.n_features,
+        };
+        let queries = sparse_metric::SparseRows {
+            indptr,
+            indices,
+            data,
+            n_rows: n_queries,
+            n_features: self.n_features,
+        };
+        let epsilon = if self.metric.is_angular() { 0.24 } else { 0.12 };
+        self.search.query_sparse(training, queries, width, epsilon)
+    }
+
+    /// Requested-width arrays for `fit_searched_neighbors_graph`.
+    pub fn training_ranks(&self) -> &RankedNeighbors {
+        &self.fit_ranks
+    }
+}
+
+fn forest_leaves(
+    data: DenseRows<'_>,
+    angular: bool,
+    k: usize,
+    projection: u64,
+    settings: SearchSettings,
+) -> Vec<Vec<usize>> {
+    let tree_count = settings.n_trees;
+    let leaf_size = MIN_LEAF_SIZE.max(MAX_FOREST_LEAF_SIZE.min(k.saturating_mul(5)));
+    reference_forest::reference_forest_leaves(
+        data,
+        projection,
+        tree_count,
+        leaf_size,
+        MAX_FOREST_DEPTH,
+        angular,
+    )
+}
+
+/// Sorted heaps as training ranks, without vacancies. Euclidean ranks hold
+/// the corrected distance; cosine ranks keep the search distance, which the
+/// caller converts after adding self.
+fn sorted_training_ranks(
+    graph: &nn_descent::NeighborHeap,
+    kind: nn_descent::SearchDistance,
+) -> Vec<Vec<TrainingNeighbor>> {
+    graph
+        .indices
+        .chunks_exact(graph.size)
+        .zip(graph.distances.chunks_exact(graph.size))
+        .map(|(indices, distances)| {
+            indices
+                .iter()
+                .zip(distances)
+                .filter(|(index, _)| **index >= 0)
+                .map(|(&row, &distance)| TrainingNeighbor {
+                    row,
+                    distance: match kind {
+                        nn_descent::SearchDistance::SquaredEuclidean => distance.sqrt(),
+                        nn_descent::SearchDistance::AlternativeDot => distance,
+                        nn_descent::SearchDistance::Pynnd(metric) => metric.correct(distance),
+                        nn_descent::SearchDistance::Sparse(metric) => metric.correct(distance),
+                    },
+                    fresh: false,
+                })
+                .collect()
+        })
+        .collect()
+}
+
 fn seed_forest(
     data: DenseRows<'_>,
     metric: DistanceMetric,
@@ -404,8 +978,7 @@ fn seed_forest(
         let mut cutoffs = (metric == DistanceMetric::Euclidean
             && data.n_features == 32
             && data.n_rows >= SMALL_DATA_LIMIT
-            && std::is_x86_feature_detected!("avx")
-            && std::is_x86_feature_detected!("fma"))
+            && wide_fused_kernels())
         .then(|| vec![f32::INFINITY; n_rows]);
         for ordinal in 0..tree_count {
             for leaf in projection::training_leaves(
@@ -593,8 +1166,14 @@ fn approximate_euclidean(left: &[f32], right: &[f32]) -> f32 {
 }
 
 fn approximate_squared_euclidean(left: &[f32], right: &[f32]) -> f32 {
+    if narrow_kernels() {
+        return narrow_reduction(left.len(), 0.0, |i, sum| {
+            let delta = left[i] - right[i];
+            sum + delta * delta
+        });
+    }
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("fma") {
+    if wide_fused_kernels() {
         // SAFETY: the runtime check covers both enabled target features.
         return unsafe { approximate_squared_euclidean_fma(left, right) };
     }
@@ -604,10 +1183,52 @@ fn approximate_squared_euclidean(left: &[f32], right: &[f32]) -> f32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma")]
 fn approximate_squared_euclidean_fma(left: &[f32], right: &[f32]) -> f32 {
+    use std::arch::x86_64::{
+        _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm256_sub_ps,
+    };
     if let (Ok(left), Ok(right)) = (<&[f32; 32]>::try_from(left), <&[f32; 32]>::try_from(right)) {
         return squared_euclidean_32(left, right);
     }
-    approximate_squared_euclidean_portable(left, right)
+    // The portable order with the 32 lanes in four AVX registers.
+    let (blocks_left, left) = left.as_chunks::<32>();
+    let (blocks_right, right) = right.as_chunks::<32>();
+    let mut sum = 0.0;
+    if !blocks_left.is_empty() {
+        let mut acc = [_mm256_setzero_ps(); 4];
+        for (x, y) in blocks_left.iter().zip(blocks_right) {
+            for (c, lane) in acc.iter_mut().enumerate() {
+                // SAFETY: each 32-float block holds the eight floats at 8c..8c+8.
+                let delta = unsafe {
+                    _mm256_sub_ps(
+                        _mm256_loadu_ps(x.as_ptr().add(8 * c)),
+                        _mm256_loadu_ps(y.as_ptr().add(8 * c)),
+                    )
+                };
+                *lane = _mm256_fmadd_ps(delta, delta, *lane);
+            }
+        }
+        let mut wide = [0.0_f32; 32];
+        for (c, lane) in acc.iter().enumerate() {
+            // SAFETY: `wide` has room for the eight floats at 8c..8c+8.
+            unsafe { _mm256_storeu_ps(wide.as_mut_ptr().add(8 * c), *lane) };
+        }
+        sum = reduce_32_lanes(&wide);
+    }
+    let (blocks_left, left) = left.as_chunks::<4>();
+    let (blocks_right, right) = right.as_chunks::<4>();
+    let mut lanes = [sum, 0.0, 0.0, 0.0];
+    for (left, right) in blocks_left.iter().zip(blocks_right) {
+        for ((lane, left), right) in lanes.iter_mut().zip(left).zip(right) {
+            let delta = left - right;
+            *lane = delta.ref_mul_add(delta, *lane);
+        }
+    }
+    sum = reduce_4_lanes(&lanes);
+    for (left, right) in left.iter().zip(right) {
+        let delta = left - right;
+        sum = delta.ref_mul_add(delta, sum);
+    }
+    sum
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -668,7 +1289,7 @@ fn approximate_squared_euclidean_portable(left: &[f32], right: &[f32]) -> f32 {
         for (left, right) in blocks_left.iter().zip(blocks_right) {
             for ((lane, left), right) in wide.iter_mut().zip(left).zip(right) {
                 let delta = left - right;
-                *lane = delta.mul_add(delta, *lane);
+                *lane = delta.ref_mul_add(delta, *lane);
             }
         }
         sum = reduce_32_lanes(&wide);
@@ -679,13 +1300,13 @@ fn approximate_squared_euclidean_portable(left: &[f32], right: &[f32]) -> f32 {
     for (left, right) in blocks_left.iter().zip(blocks_right) {
         for ((lane, left), right) in lanes.iter_mut().zip(left).zip(right) {
             let delta = left - right;
-            *lane = delta.mul_add(delta, *lane);
+            *lane = delta.ref_mul_add(delta, *lane);
         }
     }
     sum = reduce_4_lanes(&lanes);
     for (left, right) in left.iter().zip(right) {
         let delta = left - right;
-        sum = delta.mul_add(delta, sum);
+        sum = delta.ref_mul_add(delta, sum);
     }
     sum
 }
@@ -1046,7 +1667,7 @@ type EuclideanComparator = unsafe fn(
 
 fn euclidean_comparator(width: usize) -> EuclideanComparator {
     #[cfg(target_arch = "x86_64")]
-    if width == 32 && std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("fma") {
+    if width == 32 && wide_fused_kernels() {
         return compare_euclidean_32;
     }
     let _ = width;
@@ -1157,6 +1778,23 @@ enum Tree {
         left: Box<Tree>,
         right: Box<Tree>,
     },
+    /// A split of PyNNDescent's hub search tree with its materialized
+    /// float32 hyperplane and offset: points with a positive margin go left.
+    Planar {
+        normal: Vec<f32>,
+        offset: f32,
+        left: Box<Tree>,
+        right: Box<Tree>,
+    },
+    /// A split of the hub search tree over sparse rows: a sparse hyperplane
+    /// (sorted columns and values) and its float32 offset.
+    SparsePlanar {
+        columns: Vec<usize>,
+        values: Vec<f32>,
+        offset: f32,
+        left: Box<Tree>,
+        right: Box<Tree>,
+    },
 }
 
 impl Tree {
@@ -1224,7 +1862,10 @@ impl Tree {
                     }
                 }
             }
-            Self::Split { left, right, .. } | Self::Balanced { left, right } => {
+            Self::Split { left, right, .. }
+            | Self::Balanced { left, right }
+            | Self::Planar { left, right, .. }
+            | Self::SparsePlanar { left, right, .. } => {
                 left.seed(data, metric, ranks, k)?;
                 right.seed(data, metric, ranks, k)?;
             }
@@ -1236,6 +1877,19 @@ impl Tree {
         match self {
             Self::Leaf(rows) => rows,
             Self::Balanced { left, .. } => left.leaf(data, metric, query),
+            Self::Planar {
+                normal,
+                offset,
+                left,
+                right,
+            } => {
+                let margin =
+                    projection::accumulate_projection(query.len(), *offset, |i, sum: f32| {
+                        normal[i].ref_mul_add(query[i], sum)
+                    });
+                if margin > 0.0 { left } else { right }.leaf(data, metric, query)
+            }
+            Self::SparsePlanar { left, .. } => left.leaf(data, metric, query),
             Self::Split {
                 a, b, left, right, ..
             } => {

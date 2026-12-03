@@ -1,13 +1,17 @@
 import hashlib
 import json
 from pathlib import Path
+import pickle
 import sys
 
 import numpy as np
 import pytest
+from scipy.sparse import csr_matrix
 
-from umap_alternative import UMAP
-from umap_alternative._feature_search import ApproximateFeatureIndex
+from umap_alternative import UMAP, _native
+from umap_alternative._feature_search import (
+    ApproximateFeatureIndex, RinndFeatureIndex, SparseApproximateFeatureIndex,
+)
 from umap_alternative._umap import _fit_neighbor_arrays
 
 
@@ -19,6 +23,53 @@ REFERENCE = json.loads(FIXTURE.read_text(encoding="utf-8"))
 
 def digest(values, dtype):
     return hashlib.sha256(np.asarray(values, dtype=dtype).tobytes(order="C")).hexdigest()
+
+
+@pytest.mark.parametrize("backend", ["rinnd", "sparse"])
+def test_approximate_index_rebuilds_from_pickled_features(backend):
+    data = np.random.RandomState(42).normal(size=(521, 37)).astype(np.float32)
+    queries = data[:7, ::-1]
+    if backend == "rinnd":
+        index = RinndFeatureIndex(
+            data, 8, "cosine", seed=42, n_trees=5, n_iters=5, max_candidates=20,
+            normalize=True, input_normalized=False, n_jobs=3, angular=True,
+        )
+    else:
+        index = SparseApproximateFeatureIndex(
+            csr_matrix(np.where(np.abs(data) > 1, data, 0)), 8, "euclidean",
+            np.random.RandomState(42), modern=False, n_threads=1,
+        )
+        queries = csr_matrix(queries)
+
+    restored = pickle.loads(pickle.dumps(index))
+    for expected, actual in zip(index.training_ranks(), restored.training_ranks()):
+        np.testing.assert_array_equal(actual, expected)
+    for expected, actual in zip(index.query(queries, 5), restored.query(queries, 5)):
+        np.testing.assert_array_equal(actual, expected)
+
+
+def test_approximate_indices_reject_malformed_input_buffers():
+    with pytest.raises(ValueError, match="data does not match its shape"):
+        _native.NativeRinndIndex(b"\0" * 9, 2, 1, "euclidean", 2)
+    offsets = np.array([0, 1, 2], dtype=np.int64).tobytes()
+    negative_column = np.array([0, -1], dtype=np.int64).tobytes()
+    data = np.ones(2, dtype=np.float32).tobytes()
+    _, words, cursor, *_ = np.random.RandomState(42).get_state()
+    with pytest.raises(ValueError, match="CSR indices and offsets must fit usize"):
+        _native.NativeSparseApproximateIndex(
+            offsets, negative_column, data, 1, 2, "euclidean", (words.tolist(), cursor),
+            modern=False, n_threads=1,
+        )
+
+
+def test_older_umap_pickle_uses_default_search_parameters():
+    model = UMAP()
+    del model.nearest_neighbor_backend
+    del model.angular_rp_forest
+    restored = pickle.loads(pickle.dumps(model))
+    parameters = restored.get_params()
+    assert parameters["nearest_neighbor_backend"] == "auto"
+    assert parameters["angular_rp_forest"] is False
 
 
 @pytest.mark.parametrize(

@@ -109,10 +109,17 @@ def test_wide_csr_embedding_and_fitted_input_transform_stay_sparse(monkeypatch):
     assert model.transform(training.copy()) is model.graph_
 
 
+def test_sparse_features_fit_the_modern_layout():
+    # umap-learn 0.6 lays out sparse features with compatibility_layout=False.
+    training = from_record(REFERENCE["training"]["csr"])
+    model = UMAP(**(REFERENCE["options"] | {"compatibility_layout": False})).fit(training)
+    assert model.embedding_.shape[0] == training.shape[0]
+    assert np.isfinite(model.embedding_).all()
+
+
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
-        ({"compatibility_layout": False}, "require the compatibility layout"),
         ({"densmap": True}, "density fitting with sparse features"),
         ({"output_dens": True}, "density fitting with sparse features"),
     ],

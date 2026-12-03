@@ -68,7 +68,8 @@ def fit_case(case, method):
     if case.get("warm_gaussian"):
         rng.standard_normal()
     assert rng_checkpoint(rng) == case["rng_start"]
-    model = UMAP(**case["options"], random_state=rng, n_jobs=1)
+    # The fixture records umap-learn with init="spectral"; the default is "auto".
+    model = UMAP(**case["options"], init="spectral", random_state=rng, n_jobs=1)
     data = np.asarray(case["data"], dtype=np.float32)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")

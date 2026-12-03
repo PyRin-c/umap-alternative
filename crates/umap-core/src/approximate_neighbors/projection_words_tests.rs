@@ -144,7 +144,9 @@ fn record_splits(
             record_splits(*left, pivots, leaves, slots, 2 * slot + 1);
             record_splits(*right, pivots, leaves, slots, 2 * slot + 2);
         }
-        Tree::Balanced { .. } => panic!("unexpected tree split"),
+        Tree::Balanced { .. } | Tree::Planar { .. } | Tree::SparsePlanar { .. } => {
+            panic!("unexpected tree split")
+        }
     }
 }
 
